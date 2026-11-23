@@ -358,10 +358,12 @@ class ACLSceneSettings(PropertyGroup):
     tree_storage: EnumProperty(
         update=_source_changed, name="Tree storage", default="STRIDED",
         items=(
-            ("STRIDED", "Reserved", "Original fixed slots per level; captured GPU submission"),
-            ("COMPACT", "Compact", "Allocate occupied reachable nodes and grow reusable buffers; "
-             "synchronized allocation checks, without captured GPU submission"),
+            ("STRIDED", "Strided (Default)", "Reserves fixed tree slots at each level and replays GPU work "
+             "with a CUDA graph"),
+            ("COMPACT", "Compact (Lower Memory)", "Stores only reachable tree nodes to reduce solver GPU "
+             "memory. Solver steps can take longer"),
         ),
+        description="Choose how the Galaxy solver stores its tree. Changing this setting rebuilds the initial state",
     )
     blend_mode: EnumProperty(update=_appearance_changed, name="Particle blending",items=(
         ("OPAQUE","Opaque","Solid point surfaces; source alpha is ignored"),

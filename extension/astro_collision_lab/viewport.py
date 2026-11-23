@@ -13,6 +13,7 @@ _HANDLE = None
 _OWNER = None
 _BATCHES = {}
 _RETIRE = set()
+_HELD = {}
 _SHUTDOWN = False
 _ERROR = ""
 
@@ -38,8 +39,14 @@ def attach(owner):
     request_redraw()
 
 
-def retire():
-    _RETIRE.update(_BATCHES)
+def retire(*, hold_scene=None):
+    if hold_scene is None:
+        _HELD.clear()
+    else:
+        for key, entry in _BATCHES.items():
+            if key not in _RETIRE and entry.get("draw_options") is not None:
+                _HELD[key[0]] = (hold_scene, key)
+    _RETIRE.update(set(_BATCHES) - {key for _, key in _HELD.values()})
     request_redraw()
 
 
@@ -79,14 +86,31 @@ def _palette(owner, metadata):
     return tuple(colors)
 
 
+def held_frame(scene):
+    held = _HELD.get(current_context_key())
+    return _BATCHES.get(held[1]) if held is not None and held[0] == scene else None
+
+
+def _draw_batch(entry):
+    region, view = bpy.context.region, bpy.context.region_data
+    entry["batch"].draw(
+        entry["count"], view_projection=_matrix(view.perspective_matrix),
+        view_matrix=_matrix(view.view_matrix), viewport_size=(region.width, region.height),
+        **entry["draw_options"],
+    )
+
+
 def _draw():
     global _ERROR
     try:
         _collect()
         owner = _OWNER
-        if owner is None or owner.simulation is None or bpy.context.scene != owner.scene:
+        if _SHUTDOWN or owner is None or bpy.context.scene != owner.scene:
             return
-        if _SHUTDOWN:
+        if owner.simulation is None:
+            entry = held_frame(owner.scene)
+            if entry is not None:
+                _draw_batch(entry)
             return
         owner.finish_advance()
         start = time.perf_counter()
@@ -130,12 +154,14 @@ def _draw():
             entry["batch"].update(lambda mapped: entry["writer"].write(frame, mapped, look))
             entry["version"] = version
         packed = time.perf_counter()
-        region, view = bpy.context.region, bpy.context.region_data
-        entry["batch"].draw(
-            sim.count, view_projection=_matrix(view.perspective_matrix),
-            view_matrix=_matrix(view.view_matrix), viewport_size=(region.width, region.height),
-            min_diameter_px=settings.particle_size_px, shaded=True,blend_mode=settings.blend_mode,
-        )
+        entry["count"] = sim.count
+        entry["draw_options"] = dict(min_diameter_px=settings.particle_size_px, shaded=True,
+                                     blend_mode=settings.blend_mode)
+        _draw_batch(entry)
+        held = _HELD.pop(context, None)
+        if held is not None and held[1] != key:
+            _RETIRE.add(held[1])
+            _collect()
         if owner.measurement_sync:
             # Acceptance measures completion of GL work; normal playback never glFinish-es.
             entry["batch"]._gl._call("glFinish", None, ())

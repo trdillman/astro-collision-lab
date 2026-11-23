@@ -84,6 +84,43 @@ class RuntimeTests(unittest.TestCase):
     def test_explicit_reset_forgets_intent(self):
         self.live();self.r.reset(self.context)
         self.assertEqual(self.c.intent,'STOPPED');self.assertIsNone(self.c.scene)
+        self.viewport.retire.assert_called_once_with()
+    def test_rebuild_holds_presented_frame_for_the_same_scene(self):
+        self.live()
+        self.c.reset(preserve_intent=True, hold_viewport=True)
+        self.viewport.retire.assert_called_once_with(hold_scene=self.scene)
+        self.assertIsNone(self.c.simulation)
+        self.assertIs(self.c.scene, self.scene)
+        self.assertEqual(self.c.intent, 'PLAY')
+        self.c.fail(RuntimeError("rebuild failed"))
+        self.assertEqual(self.viewport.retire.call_count, 2)
+        self.viewport.retire.assert_called_with()
+    def test_held_frame_draws_during_rebuild_and_retires_on_explicit_reset(self):
+        path = ROOT / 'extension' / 'astro_collision_lab' / 'viewport.py'
+        spec = importlib.util.spec_from_file_location('astro_collision_lab._viewport_test', path)
+        viewport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(viewport)
+        viewport.current_context_key = lambda: 1
+        viewport.request_redraw = Mock()
+        viewport._draw_batch = Mock()
+        viewport.bpy.context = types.SimpleNamespace(scene=self.scene)
+        viewport._OWNER = types.SimpleNamespace(scene=self.scene, simulation=None)
+        batch = Mock()
+        options = {'blend_mode': 'ADDITIVE', 'shaded': True, 'min_diameter_px': 2.0}
+        entry = {'batch': batch, 'count': 10, 'draw_options': options}
+        viewport._BATCHES[(1, 'old-run')] = entry
+
+        viewport.retire(hold_scene=self.scene)
+        viewport._draw()
+        viewport._draw_batch.assert_called_once_with(entry)
+        assert viewport.held_frame(Scene()) is None
+        batch.close.assert_not_called()
+
+        viewport.retire()
+        viewport._draw()
+        viewport._draw_batch.assert_called_once()
+        batch.close.assert_called_once_with()
+        assert viewport.held_frame(self.scene) is None
     def test_dirty_authoring_stops_next_step(self):
         self.live();self.editor.is_dirty=lambda s:True
         self.r._tick()

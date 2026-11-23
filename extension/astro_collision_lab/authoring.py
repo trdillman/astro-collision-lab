@@ -148,6 +148,7 @@ def _validate_group_membership(collection):
 
 def _sync_galaxy(root,scene):
     existing = _managed_components(root)
+    existing_colors = {kind: tuple(obj.color) for kind, obj in existing.items()}
     p=root.acl_body
     if root.get('acl_galaxy_type')!=p.galaxy_type:
         if p.galaxy_type=='ELLIPTICAL':p.disk_fraction=0.;p.bulge_fraction=.8
@@ -181,10 +182,20 @@ def _sync_galaxy(root,scene):
         b.mass=p.mass*fraction;b.particle_count=count;b.radius=radius;b.scale_length=a
         b.thickness=p.thickness;b.toomre_q=p.toomre_q;b.rotation_fraction=p.rotation_fraction if kind=='DISK' else 0.
         b.seed=p.seed;b.velocity=p.velocity;b.spin=p.spin
-        if created:obj.color=(.25,.6,1.,1.) if kind=='DISK' else ((1.,.65,.25,1.) if kind=='BULGE' else (.08,.12,.2,.12))
+        if created:
+            color = root.get(f'acl_component_color_{kind.lower()}')
+            if color is None:
+                if kind == 'DISK':
+                    color = existing_colors.get('BULGE', (.25, .6, 1., 1.))
+                elif kind == 'BULGE':
+                    color = existing_colors.get('DISK', (1., .65, .25, 1.))
+                else:
+                    color = (.08, .12, .2, .12)
+            obj.color = color
         if created or obj.get('acl_guide_radius') != b.radius or obj.get('acl_guide_thickness') != b.thickness or obj.get('acl_guide_kind') != b.kind:
             _guide(obj)
-    for obj in existing.values():
+    for kind, obj in existing.items():
+        root[f'acl_component_color_{kind.lower()}'] = existing_colors[kind]
         mesh=obj.data;bpy.data.objects.remove(obj,do_unlink=True)
         if mesh.users==0:bpy.data.meshes.remove(mesh)
 
@@ -231,13 +242,14 @@ def synchronize(scene):
         if collection is None or collection not in tuple(ui._scene_collections(scene)):
             return
         _validate_group_membership(collection)
-        # Update roots before capturing new children and their evaluated matrices.
-        for obj in tuple(collection.all_objects):
-            if obj.acl_body.is_galaxy and not obj.get('acl_component'):
-                key = _root_key(obj)
-                if _SIGNATURES.get(('root', obj.as_pointer())) != key:
-                    _sync_galaxy(obj, scene)
-                    _SIGNATURES[('root', obj.as_pointer())] = _root_key(obj)
+        # A type change can delete children and invalidate their Blender handles.
+        roots = [obj for obj in collection.all_objects
+                 if obj.acl_body.is_galaxy and not obj.get('acl_component')]
+        for root in roots:
+            identity = ('root', root.as_pointer())
+            if _SIGNATURES.get(identity) != _root_key(root):
+                _sync_galaxy(root, scene)
+                _SIGNATURES[identity] = _root_key(root)
         for obj in tuple(collection.all_objects):
             p = obj.acl_body
             if p.native_primitive and p.enabled and not p.is_galaxy:
@@ -315,7 +327,7 @@ def flush():
                         controller.sources = tuple(objects)
                     continue
                 if owned and (controller.signature != signature or replaced):
-                    controller.reset(preserve_intent=True)
+                    controller.reset(preserve_intent=True, hold_viewport=True)
                 accept_snapshot(scene, config, bodies, objects)
                 scene.acl_settings.authoring_status = 'Preview - Galaxy isolation not validated for this model' if config.mode == 'GALAXY' else 'Preview'
                 if owned and controller.intent != 'STOPPED':
@@ -369,8 +381,9 @@ def pause_restart(scene):
 
 def draw():
     from .runtime import controller
+    from .viewport import held_frame
     scene = bpy.context.scene
-    if controller.scene == scene and controller.simulation is not None:
+    if controller.scene == scene and (controller.simulation is not None or held_frame(scene) is not None):
         return
     entries = _PREVIEWS.get(scene.as_pointer())
     if entries is None:

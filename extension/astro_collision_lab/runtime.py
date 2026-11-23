@@ -265,7 +265,7 @@ class Controller:
             self.message = "Live" if play else "Paused"
             _ensure_timer()
             return
-        self.reset(preserve_intent=True)
+        self.reset(preserve_intent=True, hold_viewport=True)
         self.single_step_pending = self.intent == "STEP"
         # Termination is asynchronous. Keep the UI responsive while ensuring
         # that only one owned preparation worker can use the GPU at a time.
@@ -391,6 +391,8 @@ class Controller:
         self.single_step_pending = False
         self.intent = "STOPPED"
         self.failed = True
+        if self.simulation is None:
+            viewport.retire()
         if self.scene is not None:
             self.scene.acl_settings.authoring_status = self.message
         viewport.request_redraw()
@@ -460,7 +462,7 @@ class Controller:
         if self.playing and window is not None:
             self._wake_for_playback(window)
 
-    def reset(self, *, preserve_intent=False):
+    def reset(self, *, preserve_intent=False, hold_viewport=False):
         self._release_playback_timer()
         self._advance_in_flight = False
         scene, intent = self.scene, self.intent
@@ -472,7 +474,10 @@ class Controller:
             self.warm_log.close()
             self.warm_log = None
         self.pending = None
-        viewport.retire()
+        if hold_viewport and scene is not None:
+            viewport.retire(hold_scene=scene)
+        else:
+            viewport.retire()
         if self.simulation is not None:
             self.simulation.close()
             self.simulation = None
