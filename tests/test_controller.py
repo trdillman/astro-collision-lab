@@ -128,7 +128,7 @@ class ControllerBehavior(unittest.TestCase):
         package.__path__ = [str(_RUNTIME.parent)]
         viewport = types.ModuleType(package_name + ".viewport")
         viewport.attach = lambda owner: None
-        viewport.retire = lambda: None
+        viewport.retire = lambda *, hold_scene=None: None
         viewport.request_redraw = lambda: None
         viewport.shutdown = lambda: None
         viewport.status = lambda: {"test_boundary": True}
