@@ -6,6 +6,33 @@ from astro_collision_lab import galaxy_models as gm
 from astro_collision_lab.simulation import BodySpec, SimulationConfig
 
 
+@pytest.mark.parametrize('count', [1, 64, 256, 300])
+def test_bin_groups_preserves_original_particle_and_bin_order(count):
+    rng = np.random.default_rng(132)
+    for size in (0, 1, 10000):
+        bins = rng.integers(0, count, size=size)
+        actual = list(gm._bin_groups(bins, count, np))
+        expected = [(k, np.flatnonzero(bins == k)) for k in np.unique(bins)]
+        assert [k for k, _ in actual] == [k for k, _ in expected]
+        assert all(np.array_equal(a[1], b[1]) for a, b in zip(actual, expected))
+
+
+def test_compound_sampling_matches_original_grouping(monkeypatch):
+    specs = (BodySpec('disk', kind='DISK', particle_count=700, mass=.15, radius=5., scale_length=1., galaxy_id='one'),
+             BodySpec('bulge', kind='BULGE', particle_count=300, mass=.05, radius=5., scale_length=.5, galaxy_id='one'),
+             BodySpec('halo', kind='HALO', particle_count=1000, mass=.8, radius=10., scale_length=1., galaxy_id='one'))
+    cfg = SimulationConfig(particle_count=2000)
+    monkeypatch.setattr(gm, 'KERNEL_BACKEND', 'numpy')
+    optimized = gm.sample(specs, cfg, np)
+    def original(bins, count, np):
+        for k in np.unique(bins):
+            yield k, np.flatnonzero(bins == k)
+    monkeypatch.setattr(gm, '_bin_groups', original)
+    baseline = gm.sample(specs, cfg, np)
+    assert all(np.array_equal(a, b) for row_a, row_b in zip(optimized, baseline)
+               for a, b in zip(row_a, row_b))
+
+
 def test_plummer_has_concentrated_profile_and_bound_distribution():
     body = BodySpec('halo', kind='HALO', particle_count=30000, radius=10., scale_length=1., galaxy_id='one')
     p,v,_m,_h = gm.sample((body,), SimulationConfig(particle_count=30000), np)[0]

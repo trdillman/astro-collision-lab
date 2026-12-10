@@ -70,6 +70,22 @@ def circular_curve(spec, group, G, eps, np):
     return curve
 
 
+def _bin_groups(bins, count, np):
+    """Group indices in bin order, preserving particle order within each bin."""
+    if (bins.dtype.kind in "iu" and 0 < count <= 65536 and bins.size
+            and bins.min() >= 0 and bins.max() < count):
+        sort_bins = bins.astype(np.uint8 if count <= 256 else np.uint16, copy=False)
+    else:
+        sort_bins = bins
+    order = np.argsort(sort_bins, kind="stable")
+    ends = np.cumsum(np.bincount(bins, minlength=count))
+    start = 0
+    for index, end in enumerate(ends):
+        if end > start:
+            yield index, order[start:end]
+        start = end
+
+
 def vertical_dispersion(spec,group,r,z,grid,surface,G,eps,np):
     """Vertical Jeans support of the declared sech-squared density profile.
 
@@ -93,8 +109,8 @@ def vertical_dispersion(spec,group,r,z,grid,surface,G,eps,np):
     integral[:,:-1]=np.cumsum(((f[:,1:]+f[:,:-1])*.5*np.diff(height)[None,:])[:,::-1],axis=1)[:,::-1]
     sigma2=integral/density[None,:]
     bins=np.clip(np.searchsorted(grid,r),0,len(grid)-1);out=np.empty(len(r))
-    for k in np.unique(bins):
-        ix=np.flatnonzero(bins==k);out[ix]=np.interp(abs(z[ix])/z0,u,sigma2[k])
+    for k,ix in _bin_groups(bins,len(grid),np):
+        out[ix]=np.interp(abs(z[ix])/z0,u,sigma2[k])
     return np.sqrt(np.maximum(out,0))
 
 
@@ -240,8 +256,7 @@ def vertical_speeds(spec,group,r,az,rng,G,eps,np):
     t=np.clip((r-Rg[i])/(Rg[i+1]-Rg[i]),0,1)
     row=i+(rng.random(len(r))<t)
     out=np.zeros(len(r));u=rng.random(len(r));v=rng.random(len(r));sign=np.where(rng.random(len(r))<.5,-1.,1.)
-    for k in np.unique(row):
-        ix=np.flatnonzero(row==k)
+    for k,ix in _bin_groups(row,len(Rg),np):
         p=np.interp(az[ix],zg,psi[k])
         lo=np.sqrt(np.maximum(psi[k][None,:-1]-p[:,None],0));hi=np.sqrt(np.maximum(psi[k][None,1:]-p[:,None],0))
         w=f[k][None,:]*(hi-lo);c=np.cumsum(w,axis=1);total=c[:,-1]
@@ -286,8 +301,8 @@ def eddington_speeds(spec,group,r,rng,G,eps,np):
     cdf=np.column_stack((np.zeros(len(rb)),cdf));cdf/=cdf[:,-1,None]
     bins=np.clip(np.searchsorted(rb,r)-1,0,len(rb)-1)
     out=np.empty(len(r))
-    for k in np.unique(bins):
-        ix=np.flatnonzero(bins==k);out[ix]=np.interp(rng.random(len(ix)),cdf[k],q)
+    for k,ix in _bin_groups(bins,len(rb),np):
+        out[ix]=np.interp(rng.random(len(ix)),cdf[k],q)
     return out*np.sqrt(2*np.interp(r,grid,psi))
 
 
