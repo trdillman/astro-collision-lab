@@ -27,7 +27,7 @@ def inverse_root(x: float) -> float:
 
 
 @wp.func_native("""
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 return (int)__activemask();
 #else
 return 0;
@@ -41,7 +41,18 @@ def live_lanes() -> int:
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 return __reduce_min_sync((unsigned)mask, entry);
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+unsigned remaining = (unsigned)mask;
+int result = entry;
+while (remaining) {
+    int lane = __ffs(remaining) - 1;
+    result = min(result, __shfl_sync((unsigned)mask, entry, lane));
+    remaining &= remaining - 1;
+}
+return result;
+#else
 return entry;
+#endif
 #endif
 """)
 def earliest_entry(mask: int, entry: int) -> int:
@@ -78,6 +89,17 @@ return d2;
 def opening_cutoff(reach: float, theta: float) -> float:
     ...
 
+
+
+@wp.func_native('''
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+return __any_sync((unsigned)mask, descends);
+#else
+return descends;
+#endif
+''')
+def any_descends(mask: int, descends: bool) -> bool:
+    ...
 
 # All four-component walk arrays have aligned 16-byte fields. A vector load
 # fetches the whole field together and respects the compact layout stride.
@@ -132,7 +154,7 @@ def tree_acceleration_walk(
     if i < 0:
         return
     total = wp.min(walk_offsets[count], walk_capacity)
-    body = read_float4(walk_bodies, slot)
+    body = walk_bodies[slot]
     p = vector(body[0], body[1], body[2])
     a = vector()
     interactions = wp.int32(0)
@@ -142,66 +164,75 @@ def tree_acceleration_walk(
     # earliest outstanding cell together, preserving each target's own skip
     # decisions, force terms and summation order. Completed lanes participate
     # in the vote until every live lane is done, including partial final warps.
+    # Preorder links let a vote select the next child or skip the subtree;
+    # each lane still evaluates its own entries in the original order.
     mask = live_lanes()
-    while True:
-        shared_entry = earliest_entry(mask, entry)
-        if shared_entry >= total:
-            break
-        if entry != shared_entry:
-            continue
-        link = read_int4(walk_links, entry)
+    shared_entry = wp.int32(0)
+    while shared_entry < total:
+        link = read_int4(walk_links, shared_entry)
         start = link[0]
         end = link[1]
         skip = link[2]
         packed = link[3]
         if packed < 0:
-            overflow = 1
-            entry = total
+            if entry == shared_entry:
+                overflow = 1
+                entry = total
+            shared_entry = earliest_entry(mask, entry)
             continue
         count_node = packed & 16777215
         level = packed >> 24
         if count_node == 0:
-            entry = skip
+            if entry == shared_entry:
+                entry = skip
+            shared_entry = skip
             continue
         if level == max_depth or count_node <= leaf_capacity:
             # Every slot in a node's range holds a sorted body, so the self test is
             # the slot; an inactive source was stored with zero mass.
-            cursor = start
-            while cursor <= end:
-                if cursor != slot:
-                    source = read_float4(walk_bodies, cursor)
-                    delta = vector(source[0], source[1], source[2]) - p
-                    dist2 = wp.dot(delta, delta) + softening * softening
-                    inv = inverse_root(dist2)
-                    a += delta * (gravitational_constant * source[3] * inv * inv * inv)
-                    interactions += 1
-                cursor += 1
-            entry = skip
+            if entry == shared_entry:
+                cursor = start
+                while cursor <= end:
+                    if cursor != slot:
+                        source = read_float4(walk_bodies, cursor)
+                        delta = vector(source[0], source[1], source[2]) - p
+                        dist2 = wp.dot(delta, delta) + softening * softening
+                        inv = inverse_root(dist2)
+                        a += delta * (gravitational_constant * source[3] * inv * inv * inv)
+                        interactions += 1
+                    cursor += 1
+                entry = skip
+            shared_entry = skip
             continue
-        cell = read_float4(walk_cells, entry)
-        r = vector(cell[0], cell[1], cell[2]) - p
-        d2 = wp.dot(r, r) + softening * softening
-        contains_target = slot >= start and slot <= end
-        if (not contains_target) and d2 > cell[3]:
-            moments = read_float4(walk_mass_diagonal, entry)
-            mass = moments[0]
-            inv = inverse_root(d2)
-            a += r * (gravitational_constant * mass * inv * inv * inv)
-            if use_quadrupoles != 0:
-                oq = walk_off_diagonal[entry]
-                qx = moments[1] * r[0] + oq[0] * r[1] + oq[1] * r[2]
-                qy = oq[0] * r[0] + moments[2] * r[1] + oq[2] * r[2]
-                qz = oq[1] * r[0] + oq[2] * r[1] + moments[3] * r[2]
-                r_q_r = r[0] * qx + r[1] * qy + r[2] * qz
-                inv2 = inv * inv
-                inv5 = inv2 * inv2 * inv
-                inv7 = inv5 * inv2
-                a += vector(qx, qy, qz) * (-gravitational_constant * inv5)
-                a += r * (gravitational_constant * scalar(2.5) * r_q_r * inv7)
-            interactions += 1
-            entry = skip
+        if entry == shared_entry:
+            cell = read_float4(walk_cells, entry)
+            r = vector(cell[0], cell[1], cell[2]) - p
+            d2 = wp.dot(r, r) + softening * softening
+            contains_target = slot >= start and slot <= end
+            if (not contains_target) and d2 > cell[3]:
+                moments = read_float4(walk_mass_diagonal, entry)
+                mass = moments[0]
+                inv = inverse_root(d2)
+                a += r * (gravitational_constant * mass * inv * inv * inv)
+                if use_quadrupoles != 0:
+                    oq = walk_off_diagonal[entry]
+                    qx = moments[1] * r[0] + oq[0] * r[1] + oq[1] * r[2]
+                    qy = oq[0] * r[0] + moments[2] * r[1] + oq[2] * r[2]
+                    qz = oq[1] * r[0] + oq[2] * r[1] + moments[3] * r[2]
+                    r_q_r = r[0] * qx + r[1] * qy + r[2] * qz
+                    inv2 = inv * inv
+                    inv5 = inv2 * inv2 * inv
+                    inv7 = inv5 * inv2
+                    a += vector(qx, qy, qz) * (-gravitational_constant * inv5)
+                    a += r * (gravitational_constant * scalar(2.5) * r_q_r * inv7)
+                interactions += 1
+                entry = skip
+            else:
+                entry += 1
+        if any_descends(mask, entry == shared_entry + 1):
+            shared_entry += 1
         else:
-            entry += 1
+            shared_entry = skip
 
     if overflow != 0:
         accelerations[i] = vector()
