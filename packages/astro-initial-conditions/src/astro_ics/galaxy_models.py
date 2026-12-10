@@ -71,7 +71,14 @@ def circular_curve(spec, group, G, eps, np):
 
 def _bin_groups(bins, count, np):
     """Group particle indices once, retaining the original RNG order within each bin."""
-    order = np.argsort(bins, kind="stable")
+    # NumPy can sort narrow integers faster; only narrow after verifying the
+    # values fit, so unusual callers retain the original ordering and errors.
+    if (bins.dtype.kind in "iu" and 0 < count <= 65536 and bins.size
+            and bins.min() >= 0 and bins.max() < count):
+        sort_bins = bins.astype(np.uint8 if count <= 256 else np.uint16, copy=False)
+    else:
+        sort_bins = bins
+    order = np.argsort(sort_bins, kind="stable")
     ends = np.cumsum(np.bincount(bins, minlength=count))
     start = 0
     for index, end in enumerate(ends):

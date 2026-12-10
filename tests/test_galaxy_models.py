@@ -144,3 +144,24 @@ def test_four_worker_sampling_matches_two_workers_bitwise(monkeypatch):
     for expected, actual in zip(baseline, concurrent, strict=True):
         for a, b in zip(expected, actual, strict=True):
             np.testing.assert_array_equal(a, b)
+
+
+def test_grouped_sampling_preserves_order_across_integer_boundaries():
+    rng = np.random.default_rng(412)
+    cases = [(0, np.array([], dtype=np.int64)),
+             (4, np.array([5, 0, 2, 5], dtype=np.int64))]
+    for count in (1, 255, 256, 257, 300, 65536, 65537):
+        cases.append((count, rng.integers(0, count, size=1000, dtype=np.int64)))
+    for count, bins in cases:
+        order = np.argsort(bins, kind="stable")
+        ends = np.cumsum(np.bincount(bins, minlength=count))
+        expected = []
+        start = 0
+        for index, end in enumerate(ends):
+            if end > start:
+                expected.append((index, order[start:end].tolist()))
+            start = end
+        actual = [(index, indices.tolist()) for index, indices in gm._bin_groups(bins, count, np)]
+        assert actual == expected
+    with np.testing.assert_raises(ValueError):
+        list(gm._bin_groups(np.array([-1, 0]), 4, np))
