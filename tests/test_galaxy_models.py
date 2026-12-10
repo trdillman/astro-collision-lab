@@ -108,3 +108,39 @@ def test_fast_preview_matches_full_initializer_without_solving_forces(monkeypatc
     monkeypatch.setattr(gm,'circular_curve',forbidden)
     actual=gm.preview(specs,cfg)
     assert all(np.array_equal(p,row[0]) for p,row in zip(actual,expected))
+
+
+def test_sampling_worker_heuristic_preserves_order_and_limits_memory(monkeypatch):
+    from types import SimpleNamespace
+    calls = []
+    class Result:
+        def __init__(self, value): self.value = value
+        def result(self): return self.value
+    class Pool:
+        def __init__(self, max_workers): calls.append(max_workers)
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def submit(self, function, *args): return Result(function(*args))
+    monkeypatch.setattr(gm, "ThreadPoolExecutor", Pool)
+    monkeypatch.setattr(gm, "_sample_body", lambda body, *args: body.particle_count)
+    monkeypatch.setattr(gm.os, "process_cpu_count", lambda: 8, raising=False)
+    config = object()
+    def run(count):
+        return gm.sample(tuple(SimpleNamespace(particle_count=count) for _ in range(4)), config, np)
+    assert run(25000) == [25000] * 4 and calls.pop() == 4
+    assert run(250001) == [250001] * 4 and calls.pop() == 2
+    monkeypatch.setattr(gm.os, "process_cpu_count", lambda: 2, raising=False)
+    assert run(25000) == [25000] * 4 and calls.pop() == 2
+
+
+def test_four_worker_sampling_matches_two_workers_bitwise(monkeypatch):
+    bodies = tuple(BodySpec(str(i), kind="HALO", particle_count=25000,
+                            seed=i, galaxy_id=str(i)) for i in range(4))
+    config = SimulationConfig(particle_count=100000)
+    monkeypatch.setattr(gm.os, "process_cpu_count", lambda: 2, raising=False)
+    baseline = gm.sample(bodies, config, np)
+    monkeypatch.setattr(gm.os, "process_cpu_count", lambda: 8, raising=False)
+    concurrent = gm.sample(bodies, config, np)
+    for expected, actual in zip(baseline, concurrent, strict=True):
+        for a, b in zip(expected, actual, strict=True):
+            np.testing.assert_array_equal(a, b)

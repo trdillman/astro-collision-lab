@@ -8,6 +8,7 @@ from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 import math
+import os
 import zlib
 _CURVE_CACHE={}
 _CURVE_CACHE_LOCK = Lock()
@@ -206,11 +207,15 @@ def _sample_body(s, specs, config, np):
 
 
 def sample(specs, config, np):
-    # Two NumPy workers overlap large component draws while bounding temporary memory.
-    # The size cutoff is a scheduling heuristic for smaller interactive scenes.
-    if len(specs) < 2 or sum(s.particle_count for s in specs) < 100000:
+    # Scheduling and memory heuristics: retain two workers for large scenes or
+    # CPUs with fewer than eight available threads. Four workers improved the
+    # measured four-component, up-to-one-million-particle workstation case.
+    count = sum(s.particle_count for s in specs)
+    if len(specs) < 2 or count < 100000:
         return [_sample_body(s, specs, config, np) for s in specs]
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    cpu_count = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    workers = 4 if len(specs) >= 4 and count <= 1000000 and cpu_count >= 8 else 2
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = [pool.submit(_sample_body, s, specs, config, np) for s in specs]
         return [job.result() for job in jobs]
 
