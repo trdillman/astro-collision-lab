@@ -280,8 +280,12 @@ class CompactBarnesHutRuntime(BarnesHutRuntime):
             ],
             device=device,
         )
+        walk_kernel = compact.acceleration_walk
+        if self.config.precision.value == 'float32' and wp.get_device(device).is_cuda:
+            from .galaxy_walk import tree_acceleration_walk
+            walk_kernel = tree_acceleration_walk
         wp.launch(
-            compact.acceleration_walk,
+            walk_kernel,
             dim=count,
             inputs=[
                 arrays["sorted_indices"],

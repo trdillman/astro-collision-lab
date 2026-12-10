@@ -113,6 +113,46 @@ def test_compact_cpu_runtime_preserves_direct_force_and_updates(count, depth, wi
         runtime.close()
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize('count', [1, 31, 32, 33, 513])
+@pytest.mark.parametrize('quadrupoles', [False, True])
+def test_cuda_warp_walk_matches_reference_tree_on_same_state(count, quadrupoles):
+    wp = pytest.importorskip('warp')
+    import numpy as np
+    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
+
+    wp.init()
+    if not wp.is_cuda_available():
+        pytest.skip('CUDA device required')
+
+    class CUDAContext:
+        device = 'cuda:0'
+        def initialize(self):
+            self.wp = wp
+
+    rng = np.random.default_rng(312)
+    positions = rng.normal(size=(count, 3)).astype(np.float32)
+    bodies = BodySet(positions=positions, velocities=np.zeros_like(positions),
+                     masses=np.full(count, 1/count, np.float32),
+                     radii=np.zeros(count, np.float32), active=np.ones(count, np.int32),
+                     stable_ids=np.arange(count, dtype=np.int64))
+    runtime = CompactBarnesHutRuntime(CUDAContext(), replace(config(count), theta=.8, quadrupoles=quadrupoles))
+    try:
+        runtime.load_bodies(bodies)
+        a = runtime._arrays
+        reference = wp.zeros_like(a['accelerations'])
+        diag = wp.zeros_like(a['diag'])
+        c = runtime.config
+        wp.launch(runtime._require_compact().acceleration_walk, dim=count, device='cuda:0', inputs=[
+            a['sorted_indices'], count, c.gravitational_constant, c.softening, c.theta,
+            c.max_depth, c.leaf_capacity, runtime.total_nodes, int(c.quadrupoles),
+            a['walk_bodies'], a['walk_offsets'], a['walk_links'], a['walk_cells'],
+            a['walk_mass_diagonal'], a['walk_off_diagonal'], reference, diag])
+        np.testing.assert_array_equal(a['accelerations'].numpy(), reference.numpy())
+    finally:
+        runtime.close()
+
+
 @pytest.mark.parametrize('case', ['coincident', 'clustered', 'tail', 'inactive', 'all_inactive'])
 @pytest.mark.parametrize('depth', [9, 16])
 def test_compact_cpu_matches_original_tree_for_edge_topologies(case, depth):
