@@ -148,6 +148,7 @@ def _validate_group_membership(collection):
 
 def _sync_galaxy(root,scene):
     existing = _managed_components(root)
+    existing_colors = {kind: tuple(obj.color) for kind, obj in existing.items()}
     p=root.acl_body
     if root.get('acl_galaxy_type')!=p.galaxy_type:
         if p.galaxy_type=='ELLIPTICAL':p.disk_fraction=0.;p.bulge_fraction=.8
@@ -183,7 +184,8 @@ def _sync_galaxy(root,scene):
         b.seed=p.seed;b.velocity=p.velocity;b.spin=p.spin
         if created:
             default=(.25,.6,1.,1.) if kind=='DISK' else ((1.,.65,.25,1.) if kind=='BULGE' else (.08,.12,.2,.12))
-            obj.color=root.get('acl_component_color_'+kind, default)
+            inherited = existing_colors.get('BULGE' if kind == 'DISK' else 'DISK', default) if kind != 'HALO' else default
+            obj.color=root.get('acl_component_color_'+kind, root.get('acl_component_color_'+kind.lower(), inherited))
         if created or obj.get('acl_guide_radius') != b.radius or obj.get('acl_guide_thickness') != b.thickness or obj.get('acl_guide_kind') != b.kind:
             _guide(obj)
     for kind,obj in existing.items():

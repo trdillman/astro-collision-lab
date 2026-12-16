@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+import numpy as np
 from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -84,6 +85,46 @@ class RuntimeTests(unittest.TestCase):
     def test_explicit_reset_forgets_intent(self):
         self.live();self.r.reset(self.context)
         self.assertEqual(self.c.intent,'STOPPED');self.assertIsNone(self.c.scene)
+        self.viewport.retire.assert_called_once_with()
+    def test_rebuild_holds_presented_frame_for_the_same_scene(self):
+        self.live()
+        self.c.reset(preserve_intent=True, preserve_frame=True)
+        self.viewport.retire.assert_not_called()
+        self.assertIsNone(self.c.simulation)
+        self.assertIs(self.c.scene, self.scene)
+        self.assertEqual(self.c.intent, 'PLAY')
+        self.c.fail(RuntimeError("rebuild failed"))
+        self.assertEqual(self.viewport.retire.call_count, 1)
+        self.viewport.retire.assert_called_with()
+    def test_held_frame_draws_during_rebuild_and_retires_on_explicit_reset(self):
+        path = ROOT / 'extension' / 'astro_collision_lab' / 'viewport.py'
+        spec = importlib.util.spec_from_file_location('astro_collision_lab._viewport_test', path)
+        viewport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(viewport)
+        viewport.current_context_key = lambda: 1
+        viewport.request_redraw = Mock()
+        identity = np.eye(4)
+        viewport.bpy.context = types.SimpleNamespace(scene=self.scene,
+            region=types.SimpleNamespace(width=800, height=600),
+            region_data=types.SimpleNamespace(perspective_matrix=identity, view_matrix=identity))
+        viewport._OWNER = types.SimpleNamespace(scene=self.scene, simulation=None, failed=False)
+        batch = Mock()
+        entry = {'batch': batch, 'count': 10, 'size': 2.0,
+                 'blend_mode': 'ADDITIVE', 'presented': True}
+        viewport._BATCHES[(1, 'old-run')] = entry
+        viewport._draw()
+        batch.draw.assert_called_once()
+        assert viewport.has_presented_frame()
+        batch.close.assert_not_called()
+        viewport.bpy.context.scene = Scene()
+        viewport._draw()
+        batch.draw.assert_called_once()
+        viewport.bpy.context.scene = self.scene
+        viewport.retire()
+        viewport._draw()
+        batch.draw.assert_called_once()
+        batch.close.assert_called_once_with()
+        assert not viewport.has_presented_frame()
     def test_dirty_authoring_stops_next_step(self):
         self.live();self.editor.is_dirty=lambda s:True
         self.r._tick()
