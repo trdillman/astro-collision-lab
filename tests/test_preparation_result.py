@@ -1,5 +1,6 @@
 import json
-from astro_collision_lab.preparation_result import write_failure, failure_message
+
+from astro_collision_lab.preparation_result import failure_message, write_failure
 
 
 def test_failed_isolation_round_trip_preserves_log_and_measurements(tmp_path):

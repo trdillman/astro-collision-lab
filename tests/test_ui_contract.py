@@ -4,12 +4,11 @@ The fake records the layout commands the production draw code emits; Blender
 RNA declarations are captured at import so callback routing is also exercised.
 """
 import importlib.util
-from pathlib import Path
 import sys
-from types import ModuleType, SimpleNamespace
 import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
-
 
 PACKAGE = Path(__file__).resolve().parents[1] / 'extension' / 'astro_collision_lab'
 
@@ -67,8 +66,8 @@ class Layout:
 
 
 def body(**overrides):
-    values = dict(enabled=True, is_galaxy=False, native_primitive=True,
-                  is_mesh_proxy=False, kind='DISK', disk_fraction=.2)
+    values = {'enabled': True, 'is_galaxy': False, 'native_primitive': True,
+                  'is_mesh_proxy': False, 'kind': 'DISK', 'disk_fraction': .2}
     values.update(overrides)
     return SimpleNamespace(**values)
 

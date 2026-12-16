@@ -12,7 +12,6 @@ from pathlib import Path
 import bpy
 import gpu
 import numpy as np
-
 from astro_collision_lab import cuda_gl
 
 
@@ -54,7 +53,7 @@ def reference(matrix, center, axes, radius, size, clear_depth):
 
 
 def run():
-    output = Path(OUTPUT_DIR)
+    output = Path(OUTPUT_DIR)  # noqa: F821 - OUTPUT_DIR is injected into the exec namespace by the caller (see docstring)
     output.mkdir(parents=True, exist_ok=True)
     size = 256
     results = []
@@ -128,8 +127,8 @@ def run():
                     extra = int(np.count_nonzero(actual & ~expected))
                     common = expected & actual
                     error = float(np.max(np.abs(depth[common]-exact[common]))) if common.any() else 0.
-                    result = dict(name=name, expected_pixels=int(expected.sum()), actual_pixels=int(actual.sum()),
-                                  missing=missing, extra=extra, max_depth_error=error)
+                    result = {'name': name, 'expected_pixels': int(expected.sum()), 'actual_pixels': int(actual.sum()),
+                                  'missing': missing, 'extra': extra, 'max_depth_error': error}
                     # At most a one-pixel float32 tangent classification difference.
                     result['passed'] = missing+extra <= 1 and error < 2e-5
                     results.append(result)
@@ -139,10 +138,10 @@ def run():
                 gl.delete(vao, vbo, program)
     finally:
         offscreen.free()
-    receipt = dict(passed=all(r['passed'] for r in results), cases=results, pid=os.getpid(),
-                   blender=bpy.app.version_string, module=cuda_gl.__file__,
-                   shader_strings_sha256=hashlib.sha256((cuda_gl._VERTEX+cuda_gl._FRAGMENT).encode()).hexdigest(),
-                   shader_source_sha256=hashlib.sha256(Path(cuda_gl.__file__).read_bytes()).hexdigest())
+    receipt = {'passed': all(r['passed'] for r in results), 'cases': results, 'pid': os.getpid(),
+                   'blender': bpy.app.version_string, 'module': cuda_gl.__file__,
+                   'shader_strings_sha256': hashlib.sha256((cuda_gl._VERTEX+cuda_gl._FRAGMENT).encode()).hexdigest(),
+                   'shader_source_sha256': hashlib.sha256(Path(cuda_gl.__file__).read_bytes()).hexdigest()}
     (output/'sphere-depth-result.json').write_text(json.dumps(receipt, indent=2))
     print(json.dumps(receipt))
     assert receipt['passed'], 'Shader differs from analytic reference; see receipt'

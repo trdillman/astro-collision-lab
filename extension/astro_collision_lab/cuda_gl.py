@@ -13,6 +13,17 @@ import threading
 from contextlib import contextmanager
 
 
+def scene_depth_available(shading_type, show_overlays):
+    """Whether Blender binds real scene depth for a POST_VIEW handler in this view.
+
+    Measured on Blender 5.2 (2026-11-17 viewport depth probe, with an occluding
+    mesh): Solid and Rendered carry mesh depth with overlays on or off, but
+    Material Preview with overlays off binds a depth buffer of all 0.0 under
+    GL_ALWAYS, so depth-testing against it hides every particle.
+    """
+    return not (str(shading_type).upper() == "MATERIAL" and not show_overlays)
+
+
 def current_context_key():
     """Current WGL context handle, or zero on unsupported/no-context surfaces."""
     if os.name != "nt":
@@ -300,6 +311,11 @@ class _GL:
     def _enabled_indexed(self, enum, index):
         return bool(self._call("glIsEnabledi", C.c_ubyte, (C.c_uint, C.c_uint), enum, index))
 
+    def _float(self, enum):
+        value = C.c_float()
+        self._call("glGetFloatv", None, (C.c_uint, C.POINTER(C.c_float)), enum, C.byref(value))
+        return float(value.value)
+
     def _enable_indexed(self, enum, index, enabled):
         self._call(
             "glEnablei" if enabled else "glDisablei", None, (C.c_uint, C.c_uint), enum, index
@@ -488,6 +504,14 @@ class _GL:
             self._enable(0x0B44, False)
             self._enable(0x0B71, True)
             self._call("glDepthFunc", None, (C.c_uint,), 0x0203)
+            if not options.get("scene_depth", True):
+                # Blender bound no scene depth for this view (see scene_depth_available):
+                # reset it to far so particles still depth-sort against each other.
+                clear_value = self._float(0x0B73)
+                self._call("glDepthMask", None, (C.c_ubyte,), 1)
+                self._call("glClearDepth", None, (C.c_double,), 1.0)
+                self._call("glClear", None, (C.c_uint,), 0x00000100)
+                self._call("glClearDepth", None, (C.c_double,), clear_value)
             blend = options["blend_mode"]
             self._enable_indexed(0x0BE2, 0, blend != "OPAQUE")
             self._call("glDepthMask", None, (C.c_ubyte,), blend == "OPAQUE")
@@ -688,6 +712,7 @@ class CudaGLBatch:
         stretch=1.0,
         fixed_normal=(0, 0, 1),
         lock_axis=(0, 0, 1),
+        scene_depth=True,
     ):
         self._check()
         if self._mapped:
@@ -740,6 +765,7 @@ class CudaGLBatch:
                 stretch=stretch,
                 fixed_normal=normal,
                 lock_axis=axis,
+                scene_depth=bool(scene_depth),
             )
             self._draws += 1
 

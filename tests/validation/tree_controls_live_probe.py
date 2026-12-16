@@ -7,7 +7,6 @@ import time
 import traceback
 
 import bpy
-
 from astro_collision_lab import runtime
 from astro_collision_lab.simulation import SimulationConfig
 
@@ -106,7 +105,7 @@ def begin():
                 return None
             proof['phase'] = phase
             return .4
-        except Exception:
+        except Exception:  # noqa: BLE001 - probe timer records any failure
             proof['errors'].append(traceback.format_exc())
             proof['phase'] = 'FAILED'
             bpy.ops.acl.pause()

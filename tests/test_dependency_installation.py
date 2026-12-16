@@ -8,7 +8,6 @@ import zipfile
 from pathlib import Path
 
 import pytest
-
 from astro_collision_lab import dependencies as deps
 from astro_collision_lab import install_dependency as installer
 

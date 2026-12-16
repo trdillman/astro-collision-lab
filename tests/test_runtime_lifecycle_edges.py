@@ -373,6 +373,39 @@ class RuntimeLifecycleEdges(unittest.TestCase):
         self.assertEqual(proxy.hide_set.call_args.args, (False,))
         self.assertIs(proxy.hide_set.call_args.kwargs["view_layer"], layer)
 
+    def test_reset_then_reopen_never_resumes_playback(self):
+        # 2026-11-06 report: Start, Pause, Step, Reset, save, reopen played again.
+        self.make_live()
+        self.runtime.pause(self.context)
+        self.runtime.reset(self.context)
+        self.runtime.register_handlers()
+        begin = patch.object(self.controller, "begin", wraps=self.controller.begin)
+        with begin as spy:
+            for operation in ("load_pre", "undo_pre", "undo_post", "redo_pre", "redo_post"):
+                for handler in tuple(getattr(self.bpy.app.handlers, operation)):
+                    handler(None)
+            self.bpy.app.timers.pump()
+            spy.assert_not_called()
+        self.assertIsNone(self.controller.scene)
+        self.assertIsNone(self.controller.simulation)
+        self.assertEqual(self.controller.intent, "STOPPED")
+        self.assertFalse(self.controller.playing)
+
+
+    def test_reopen_while_playing_does_not_carry_history_intent(self):
+        # An undo snapshot taken during play must not survive a file load.
+        self.make_live()
+        self.runtime.register_handlers()
+        for handler in tuple(self.bpy.app.handlers.undo_pre):
+            handler(None)
+        for handler in tuple(self.bpy.app.handlers.load_pre):
+            handler(None)
+        for handler in tuple(self.bpy.app.handlers.undo_post):
+            handler(None)
+        self.assertIsNone(self.controller.scene)
+        self.assertEqual(self.controller.intent, "STOPPED")
+        self.editor.changed.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

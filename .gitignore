@@ -5,9 +5,18 @@ __pycache__/
 build/
 artifacts/
 status/
+.local/
+.pytest_cache/
+.ruff_cache/
+# agent dot-folders
+.claude/
+.codex/
+.omp/
+.autonomous/
+graft/
 *.egg-info/
-dist/
 /extension/astro_collision_lab/_build.json
+dist/
 
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/

@@ -2,9 +2,8 @@
 import dataclasses
 
 import pytest
-
+from astro_collision_lab.interaction import equilibrium_signature, physical_signature
 from astro_collision_lab.simulation import BodySpec, SimulationConfig
-from astro_collision_lab.interaction import physical_signature, equilibrium_signature
 
 
 def test_default_depth_preserves_the_existing_solver():
@@ -34,7 +33,7 @@ def test_invalid_depth_is_rejected_before_sampling_or_gpu_work(depth):
 
 def test_particle_limit_follows_selected_depth_and_fails_before_sampling():
     SimulationConfig(particle_count=800000, tree_max_depth=9).validate()
-    with pytest.raises(ValueError, match='800000.*16.*12800001.*9000000'):
+    with pytest.raises(ValueError, match=r'800000.*16.*12800001.*9000000'):
         SimulationConfig(particle_count=800000, tree_max_depth=16).validate()
 
 

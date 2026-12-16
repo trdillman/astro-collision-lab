@@ -1,6 +1,6 @@
 """Reachable, compact Barnes-Hut storage, with occupancy-driven device allocation.
 
-SPDX-License-Identifier: LicenseRef-Private-Internal
+SPDX-License-Identifier: GPL-3.0-or-later
 Moment and depth-first walk kernels below are derived from
 astro_warp/product/tree.py, vendor commit e5ebdc970a3633bc61cfe8909e28923f97ca2cfc.
 Force, softening, opening criterion and

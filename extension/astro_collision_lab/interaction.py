@@ -190,8 +190,8 @@ def warmup_identity(*, signature, code_fingerprint, runtime):
         raise ValueError("nonempty code fingerprint is required")
     if not isinstance(runtime, (tuple, list)) or not runtime:
         raise ValueError("nonempty runtime tuple is required")
-    identity = dict(schema=SCHEMA_VERSION, signature=signature,
-                    code_fingerprint=code_fingerprint, runtime=json.loads(_json(runtime)))
+    identity = {"schema": SCHEMA_VERSION, "signature": signature,
+                    "code_fingerprint": code_fingerprint, "runtime": json.loads(_json(runtime))}
     identity["request_id"] = hashlib.sha256(_json(identity).encode("utf-8")).hexdigest()
     return identity
 

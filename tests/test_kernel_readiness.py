@@ -1,5 +1,4 @@
 import pytest
-
 from astro_collision_lab.interaction import kernel_identity
 from astro_collision_lab.simulation import SimulationConfig
 from astro_collision_lab.warm_worker import kernel_probe

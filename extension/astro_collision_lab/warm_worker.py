@@ -1,8 +1,8 @@
 """Owned background Blender process for bounded kernel probes or explicit validation."""
 
-import json
 import importlib
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
@@ -48,8 +48,9 @@ def main(request_path):
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
-    import warp as wp
     from types import SimpleNamespace
+
+    import warp as wp
 
     simulation = importlib.import_module(name + ".simulation")
     appearance = importlib.import_module(name + ".device_appearance")
@@ -88,6 +89,10 @@ def main(request_path):
     sim = simulation.AstroCollisionSimulation(config)
     try:
         sim.initialize([simulation.BodySpec(**body) for body in request["bodies"]])
+        if config.mode.upper() == "GALAXY":
+            # The sphere probe never samples a disk; compile the disk sampler's
+            # kernels here so authored disks do not compile on the UI thread.
+            importlib.import_module(name + "._galaxy_kernels").warm()
         sim.step()
         channels = sim.display_channels()
         frame = SimpleNamespace(channels=channels, count=sim.count)
@@ -114,7 +119,7 @@ if __name__ == "__main__":
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from preparation_result import write_failure
             write_failure(request_path, error)
-        except Exception:
+        except Exception:  # noqa: BLE001 - failure reporting must never replace the original error
             # Failure reporting must never replace the original traceback.
             import traceback
             traceback.print_exc()

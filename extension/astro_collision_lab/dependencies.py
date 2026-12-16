@@ -1,6 +1,7 @@
 """Extension-owned, exact-version runtime installation; no wheels in releases."""
 import sys
 from pathlib import Path
+
 VERSION='1.18.0'
 FLOOR=(1,18,0)
 
@@ -44,7 +45,9 @@ def _on_exit(*args):
 
 def _stop_installation():
     global _ENABLED,_PROCESS,_LOG,_ERROR
-    import bpy,subprocess
+    import subprocess
+
+    import bpy
     _ENABLED=False
     process,log=_PROCESS,_LOG
     # Detach first: any late timer must not activate a module after disable/exit.
@@ -107,8 +110,8 @@ def activate(required=False):
         sys.path.insert(0,str(path))
     try:
         import warp as wp
-    except ImportError:
-        if required:raise RuntimeError('Install Warp 1.18.0 in Astro Collision Lab preferences')
+    except ImportError as error:
+        if required:raise RuntimeError('Install Warp 1.18.0 in Astro Collision Lab preferences') from error
         return False
     if not compatible(wp.__version__):
         if required:raise RuntimeError(_version_error(wp))
@@ -135,7 +138,11 @@ def _redraw_preferences():
 
 def install():
     global _PROCESS,_LOG,_ERROR,_TEMP_ROOT,_LAST_PROGRESS
-    import bpy,os,subprocess,tempfile
+    import os
+    import subprocess
+    import tempfile
+
+    import bpy
     if not _ENABLED:raise RuntimeError('Enable Astro Collision Lab before installing Warp')
     if _PROCESS is not None:
         if _PROCESS.poll() is None:return
@@ -200,7 +207,7 @@ def _poll():
         _ERROR=detail+' (exit '+str(result)+'); log: '+str(log_path)
     else:
         try:activate(required=True)
-        except Exception as exc:_ERROR=str(exc)
+        except Exception as exc:_ERROR=str(exc)  # noqa: BLE001 - record any activation failure for the preferences UI
     _LOG=None
     _cleanup_temp()
     _LAST_PROGRESS=''

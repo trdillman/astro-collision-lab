@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def api():
-    path = ROOT / 'validation' / 'paired_solver_probe.py'
+    path = ROOT / 'tests' / 'validation' / 'paired_solver_probe.py'
     assert path.is_file(), 'Executable paired solver comparison is missing'
     spec = importlib.util.spec_from_file_location('paired_solver_probe_test', path)
     module = importlib.util.module_from_spec(spec)

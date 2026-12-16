@@ -1,7 +1,10 @@
 # Runtime fingerprints must survive Windows checkouts unchanged.
 extension/** text eol=lf
-# Shared package modules must match the add-on byte for byte on Windows too.
-packages/** text=auto eol=lf
-# Preserve captured evidence and historical patches byte for byte.
+# Preserve vendor delta patch byte for byte.
+extension/**/_vendor/*.patch -text whitespace=-blank-at-eol
+# Package copies must stay byte-identical to the add-on (tools/sync_packages.py).
+packages/** text eol=lf
+
+# Historical evidence remains byte-identical.
 docs/evidence/** -text
 docs/*.patch -text

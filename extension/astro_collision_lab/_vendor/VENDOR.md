@@ -26,7 +26,8 @@ instead of deriving gas virial energy, and uses a distinct checkpoint backend id
 No original product registry/model/factory/scheduler/Blender files are changed.
 
 Attribution: the underlying solver implementation is the user's Astro Warp project.
-This record identifies source provenance; it does not assert a third-party public license.
+This record identifies source provenance. Both projects have the same owner; the vendored code
+is distributed under the extension's GPL-3.0-or-later license (see `LICENSE`).
 Existing source notices are retained. The SpaceSim-inspired IISPH/bond equations and their
 limitations remain documented in the vendored source. FLUIDS source was not copied.
 
@@ -44,9 +45,10 @@ Astro Warp was not re-vendored. Only the vendored Warp version constants were up
 checks (`warp_version_compatible`) are already a same-major, minor-floor comparison and were
 left unchanged.
 
-## Galaxy binding order optimization
+## Galaxy adapter changes
 
-The local `product/tree.py` patch materializes the existing checkpoint binding order
-with NumPy for signed int64 arrays and caches the strict order check at body load.
-The add-on uses that check to select stable Morton radix sorting. Other input
-representations retain the original integer conversion.
+The feature integration also changes `product/tree.py`: it caches monotonic stable-ID
+eligibility, accepts the Galaxy walk block size, and splits queued CUDA submission
+from synchronized validation. The Galaxy/compact adapters use these hooks; force
+comparison probes remain regression checks rather than scientific qualification.
+The additional diff from the 0.3.0 tree is recorded in `galaxy-tree-delta.patch`.

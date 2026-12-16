@@ -4,7 +4,7 @@ import sys
 import traceback
 from pathlib import Path
 import bpy
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'extension'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'extension'))
 try:
     import astro_collision_lab as addon
     from astro_collision_lab import authoring

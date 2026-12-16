@@ -1,5 +1,6 @@
 """Real disk and loopback HTTP coverage for the pinned resumable installer."""
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -8,13 +9,12 @@ import sys
 import threading
 import time
 import urllib.request
-import http.client
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
-
 from astro_collision_lab import install_dependency as installer
 
 
@@ -127,7 +127,7 @@ def test_interrupted_http_transfer_resumes_exact_persisted_offset(tmp_path, tran
 def test_retry_budget_keeps_progress_and_next_invocation_resumes(tmp_path, transfer):
     transfer['actions'] = ['short', 503, 503, 503]
     seed(tmp_path, b'')
-    with pytest.raises(RuntimeError, match='saved.*resume'):
+    with pytest.raises(RuntimeError, match=r'saved.*resume'):
         installer.main(tmp_path)
     saved = part(tmp_path).read_bytes()
     assert saved == transfer['data'][:1048593]
@@ -156,7 +156,7 @@ def test_protocol_errors_are_not_retried_or_appended(tmp_path, transfer, action)
     original = transfer['data'][:51]
     seed(tmp_path, original)
     transfer['actions'] = [action]
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 - cases raise RuntimeError or urllib HTTPError; no single narrower type
         installer.main(tmp_path)
     assert len(transfer['requests']) == 1
     assert part(tmp_path).read_bytes() == original
@@ -289,7 +289,7 @@ def test_incomplete_read_exception_commits_its_partial_bytes(tmp_path, transfer,
     original = installer.urllib.request.urlopen
     failed = False
     class Interrupted(io.BytesIO):
-        headers = {'Content-Length': str(len(transfer['data']))}
+        headers: ClassVar[dict[str, str]] = {'Content-Length': str(len(transfer['data']))}
         def getcode(self):
             return 200
         def read(self, size):

@@ -11,7 +11,7 @@ Native Blender 5.1+ authoring and live simulation for Windows x64, using the sep
 - **Add objects:** Shift+A > Astro Collision Lab > Galaxy, Stellar Disk, Stellar Bulge, Dark Matter Halo, Planet / Impactor. Settings live in Object Properties and the sidebar.
 - **Move, rotate, scale** with G / R / S. Preview samples are reused for move/rotate and regenerated for shape, size, count or seed changes; full authored counts are kept.
 - **Appearance** (color, point size, blending, diagnostic colors) redraws previews and live particles immediately and never restarts physics.
-- **Physical edits** replace the evolved display with an initial-state preview; after a 350 ms quiet period the run rebuilds from the latest inputs and follows the latest Play/Pause/Step choice. This changes starting conditions; it does not push an evolved galaxy or apply a live force.
+- **Physical edits** retain the last presented frame while rebuilding; after a 350 ms quiet period the run rebuilds from the latest inputs and follows the latest Play/Pause/Step choice. This changes starting conditions; it does not push an evolved galaxy or apply a live force.
 - **Rename** freely: realization and trajectory are unchanged. Replacing a source with a different object rebuilds ownership.
 - **Undo/Redo** restores authoring choices; runtime resources are released and reacquired. Opening another file stops the run.
 - **Invalid inputs** stop preparation with an explanation; correcting them resumes the retained playback choice.
@@ -38,13 +38,12 @@ Changing depth is a physical edit: it rebuilds from the authored starting condit
 then follows the latest Start/Pause/Step choice. It does not retessellate an evolved
 state in place. Previously saved scenes retain depth 16 unless explicitly edited.
 
-**Tree storage** offers **Reserved** (the original layout and default) and **Compact**.
-Reserved allocates `1 + total_particles * depth` node slots, with a nine-million-node
+**Tree storage** offers **Strided (Default)** (the original reserved layout) and **Compact (Lower Memory)**.
+Strided allocates `1 + total_particles * depth` node slots, with a nine-million-node
 ceiling. Counts sum across every enabled source, including both galaxies' components.
 Capacity errors report that total and the selected depth before sampling begins.
 
-Compact uses a Lab-owned tree adapter, preserving the pinned vendor files and force
-equations. Its occupied, reachable nodes use compact addresses; terminal cells stop at
+Compact uses a Lab-owned tree adapter, preserving the force equations through the documented vendor adapter changes. Its occupied, reachable nodes use compact addresses; terminal cells stop at
 the configured leaf capacity or maximum depth. The sidebar shows actual used nodes
 and allocated capacity. Reusable buffers may retain capacity after a larger tree has
 been built. Compact submission checks allocation outside GPU capture, so reduced

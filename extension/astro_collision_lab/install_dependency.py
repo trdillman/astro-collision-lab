@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+
 NAME='warp_lang-1.18.0-py3-none-win_amd64.whl'
 SHA='1769e55746739f2e244a2b412123003c462ec3d977dfb5f420f924a8553d30aa'
 CHUNK_SIZE = 1024 * 1024

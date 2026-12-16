@@ -8,14 +8,13 @@ the production controller code. Every replaced module is restored after a test.
 import importlib
 import importlib.util
 import json
-from pathlib import Path
 import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
 import uuid
-
+from pathlib import Path
+from unittest.mock import patch
 
 _RUNTIME = (
     Path(__file__).resolve().parents[1]
@@ -128,7 +127,7 @@ class ControllerBehavior(unittest.TestCase):
         package.__path__ = [str(_RUNTIME.parent)]
         viewport = types.ModuleType(package_name + ".viewport")
         viewport.attach = lambda owner: None
-        viewport.retire = lambda *, hold_scene=None: None
+        viewport.retire = lambda: None
         viewport.request_redraw = lambda: None
         viewport.shutdown = lambda: None
         viewport.status = lambda: {"test_boundary": True}
@@ -230,7 +229,7 @@ class ControllerBehavior(unittest.TestCase):
         return self.runtime._tick()
 
     def _write_ready_receipt(self, text=None):
-        config, bodies, _objects = self.runtime.authored_scene(self.scene)
+        config, _bodies, _objects = self.runtime.authored_scene(self.scene)
         identity = self.contract.kernel_identity(
             config,
             code_fingerprint=self.contract.code_fingerprint(_RUNTIME.parent),

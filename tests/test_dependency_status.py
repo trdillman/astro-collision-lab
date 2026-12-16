@@ -4,7 +4,6 @@ import sys
 import types
 
 import pytest
-
 from astro_collision_lab import dependencies as deps
 
 

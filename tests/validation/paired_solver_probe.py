@@ -1,6 +1,6 @@
 """Matched main/candidate CUDA solver study, extending solver_probe's real adapter.
 
-SPDX-License-Identifier: LicenseRef-Private-Internal
+SPDX-License-Identifier: GPL-3.0-or-later
 The study measures completed solver work, not viewport cadence. Every timed trial
 is a fresh isolated Blender process under a clean exclusive blender-gate lease.
 """
@@ -27,7 +27,7 @@ import uuid
 
 
 SCHEMA = 1
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 MEASURER = Path(__file__).with_name('solver_probe.py')
 
 

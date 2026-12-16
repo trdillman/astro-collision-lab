@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import bpy
 import numpy as np
 
-from .cuda_gl import CudaGLBatch, current_context_key
-from .device_appearance import Appearance, DeviceAppearanceWriter, MATERIAL_PALETTE
+from .cuda_gl import CudaGLBatch, current_context_key, scene_depth_available
+from .device_appearance import MATERIAL_PALETTE, Appearance, DeviceAppearanceWriter
 
 _HANDLE = None
 _OWNER = None
@@ -91,7 +91,7 @@ def _draw():
     try:
         _collect()
         owner = _OWNER
-        if owner is None or owner.failed or bpy.context.scene != owner.scene:
+        if _SHUTDOWN or owner is None or owner.failed or bpy.context.scene != owner.scene:
             return
         if owner.simulation is None:
             context = current_context_key()
@@ -101,7 +101,8 @@ def _draw():
                     entry["batch"].draw(
                         entry["count"], view_projection=_matrix(view.perspective_matrix),
                         view_matrix=_matrix(view.view_matrix), viewport_size=(region.width, region.height),
-                        min_diameter_px=entry["size"], shaded=True, blend_mode=entry["blend_mode"])
+                        min_diameter_px=entry["size"], shaded=True, blend_mode=entry["blend_mode"],
+                        scene_depth=scene_depth_available(bpy.context.space_data.shading.type, bpy.context.space_data.overlay.show_overlays))
             return
         if _SHUTDOWN:
             return
@@ -148,10 +149,12 @@ def _draw():
             entry["version"] = version
         packed = time.perf_counter()
         region, view = bpy.context.region, bpy.context.region_data
+        space = bpy.context.space_data
         entry["batch"].draw(
             sim.count, view_projection=_matrix(view.perspective_matrix),
             view_matrix=_matrix(view.view_matrix), viewport_size=(region.width, region.height),
             min_diameter_px=settings.particle_size_px, shaded=True,blend_mode=settings.blend_mode,
+            scene_depth=scene_depth_available(space.shading.type, space.overlay.show_overlays),
         )
         entry.update(presented=True, count=sim.count, size=settings.particle_size_px,
                      blend_mode=settings.blend_mode)
@@ -162,7 +165,7 @@ def _draw():
         finished = time.perf_counter()
         owner.on_presented(owner.revision, sim.count, start, packed, finished, bpy.context.window)
         _ERROR = ""
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - draw handler must record any failure and fail the owner
         _ERROR = f"{type(error).__name__}: {error}"
         if _OWNER is not None:
             _OWNER.fail(error)

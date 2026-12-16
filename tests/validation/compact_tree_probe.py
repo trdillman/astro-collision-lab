@@ -67,7 +67,8 @@ def run_compact_tree_probe(device_context):
                 actual_pool_bytes = sum(array.size * wp.types.type_size_in_bytes(array.dtype)
                     for name, array in compact._arrays.items()
                     if (name.startswith('node_') and name != 'node_cursor') or
-                    name in ('walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal'))
+                    name == 'walk_storage' or ('walk_storage' not in compact._arrays and
+                    name in ('walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal')))
                 if actual_pool_bytes != status['node_storage_bytes']:
                     raise AssertionError('reported node storage does not match allocated arrays')
                 rows.append(dict(case=case, depth=depth, count=count,

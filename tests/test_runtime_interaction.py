@@ -105,6 +105,7 @@ class RuntimeTests(unittest.TestCase):
         viewport.request_redraw = Mock()
         identity = np.eye(4)
         viewport.bpy.context = types.SimpleNamespace(scene=self.scene,
+            space_data=types.SimpleNamespace(shading=types.SimpleNamespace(type="SOLID"), overlay=types.SimpleNamespace(show_overlays=True)),
             region=types.SimpleNamespace(width=800, height=600),
             region_data=types.SimpleNamespace(perspective_matrix=identity, view_matrix=identity))
         viewport._OWNER = types.SimpleNamespace(scene=self.scene, simulation=None, failed=False)

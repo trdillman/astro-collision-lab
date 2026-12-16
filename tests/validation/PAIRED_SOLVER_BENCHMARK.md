@@ -11,9 +11,9 @@ candidate revisions. Pass their `extension/astro_collision_lab` directories to
 main solver supports Warp 1.18, although its GUI requires Warp 1.15.
 
 ```powershell
-python validation/paired_solver_probe.py prepare --baseline BASELINE_ADDON_ROOT --candidate CANDIDATE_ADDON_ROOT --baseline-revision FULL_BASELINE_SHA --candidate-revision FULL_CANDIDATE_SHA --dependency WARP_118_IMPORT_ROOT --cache SHORT_OWNED_CACHE --output NEW_STUDY_DIRECTORY --storage COMPACT
-python validation/paired_solver_probe.py run --output NEW_STUDY_DIRECTORY
-python validation/paired_solver_probe.py analyze --output NEW_STUDY_DIRECTORY
+python tests/validation/paired_solver_probe.py prepare --baseline BASELINE_ADDON_ROOT --candidate CANDIDATE_ADDON_ROOT --baseline-revision FULL_BASELINE_SHA --candidate-revision FULL_CANDIDATE_SHA --dependency WARP_118_IMPORT_ROOT --cache SHORT_OWNED_CACHE --output NEW_STUDY_DIRECTORY --storage COMPACT
+python tests/validation/paired_solver_probe.py run --output NEW_STUDY_DIRECTORY
+python tests/validation/paired_solver_probe.py analyze --output NEW_STUDY_DIRECTORY
 ```
 
 `prepare` needs NumPy on the host. Trial dependencies are imported inside Blender
