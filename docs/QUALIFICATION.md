@@ -1,5 +1,60 @@
 # Qualification
 
+## Main Galaxy revalidation, 15 December 2026
+
+Blender Gate managed two fresh, isolated Windows Blender 5.1.0 sessions with Warp
+1.18.0 and an NVIDIA RTX 4080 SUPER. The add-on copied into each session matched
+main `3e3a100c0f9929938528c1e6ec98526339c2ad6e`; subsequent commits changed only
+validation probes and this report. Runtime code fingerprint:
+`98ca10df62c79ed7e69a8cb33aeb66badee722242e1939de1afc3048d1648372`.
+
+- The live rebuild probe passed at exactly 100,000 particles before and after a
+  mass edit. Disk, halo and bulge RGBA survived the type round trip. The companion
+  galaxy's complete authored BodySpec data remained unchanged. During the final
+  run's 29 solver-absent samples, the retained batch continued drawing (draw
+  counter 6 to 20) with no retirement. A new run presented its replacement.
+- Public Reset and an injected rebuild failure each left the controller stopped
+  and cleared both the active batch and deferred retirement queue after two
+  seconds. Failure injection tests the controller's error path, not a real GPU
+  device-loss recovery.
+- Playback presented 120 distinct completed states after 15 warm-up states:
+  revisions 16–135, physical time 0.31999999–2.69999994, exactly 100,000 active
+  and displayed particles on every state. CUDA/OpenGL owned-buffer interop stayed
+  strict, with no copy fallback and no particle readbacks recorded by the owned
+  buffer/packing modules. The buffer counter is explicitly not instrumented
+  across the entire process.
+- The public Validate Galaxy Isolation operator passed both the two-galaxy
+  preset and the first-root mass=3, thickness=1.53 edit. Each galaxy was evolved
+  separately at 50,000 particles through at least five reference periods, with
+  ten diagnostic checkpoints and no tree overflow. The companion's isolation
+  results were identical before and after the edit.
+
+| Isolation case | Galaxy | Steps | Max radius drift | Max energy drift | Max angular drift | Disk height drift |
+|---|---|---:|---:|---:|---:|---:|
+| Preset | A | 3475 | 1.973% | 0.000812% | 0.00991% | 5.495% |
+| Preset | B | 3472 | 1.034% | 0.001272% | 0.00848% | 4.892% |
+| Thick-disk edit | A | 2081 | 2.836% | 0.002371% | 0.01206% | 5.766% |
+| Thick-disk edit | B | 3472 | 1.034% | 0.001272% | 0.00848% | 4.892% |
+
+Existing limits were unchanged: radius drift <=5%, energy and angular drift <=1%,
+bound fraction >=99%, each component's R50/R90 drift <=5%, disk height drift <=10%.
+Host regression run: 398 tests and 41 subtests passed, excluding
+`tests/test_galaxy_models.py`; changed probes passed ruff and compilation.
+
+The probe now accepts an explicit count and timeout, asserts the actual initial
+and replacement counts, and checks an unchanged companion. Its default remains
+2,000 particles. The isolation probe also avoids copying a failure report onto
+itself, which previously could mask the worker's actual failure evidence.
+No production add-on defect was found in these runs.
+
+Raw launch receipts, logs, lifecycle and playback JSON, and both isolation worker
+requests/results are retained privately. These shared-lease runs establish
+correctness, not FPS or performance regression qualification. A screenshot showed
+live particles but included the isolated profile's first-run popup; a separate
+framebuffer capture was invalid and is excluded from visual acceptance. This is
+not a new ZIP release qualification, arbitrary-model convergence study, Linux or
+Vulkan check, long soak, or manual artist acceptance.
+
 ## 0.3.0: Windows release qualification, 18 November 2026
 
 Blender 5.2 LTS, Warp 1.18.0, NVIDIA RTX 4080 SUPER, Windows 11. The candidate was the exact ZIP recorded in PUBLICATION.md. It was installed through Blender's extension installer into a fresh isolated profile, and every one of its 99 archive members was byte-identical to the installed file, with no extra files. Background GPU use was at most 10% before every GPU run. Timing runs held an exclusive GPU lease, and only runs with a clean lease verdict count.
