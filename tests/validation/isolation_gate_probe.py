@@ -104,7 +104,8 @@ def collect(label):
     # The worker writes its gate report beside the cache marker; failures add failure.json.
     for path in (pathlib.Path(state['current']['marker'] + '.isolation.json'), dest / 'failure.json'):
         if path.exists():
-            shutil.copy2(path, dest / path.name)
+            if path.resolve() != (dest / path.name).resolve():
+                shutil.copy2(path, dest / path.name)
             run.setdefault('worker_reports', {})[path.name] = json.loads(path.read_text(encoding='utf-8'))
     check(f'{label}: isolation passed for this exact model', run['status'] == PASSED)
 

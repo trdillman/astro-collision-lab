@@ -5,13 +5,14 @@ import traceback
 from pathlib import Path
 
 
-def start(report_path):
+def start(report_path, particle_count=2000, timeout=600):
+    import dataclasses
     import bpy
     from astro_collision_lab import authoring, runtime, viewport
 
-    report = {"phase": "start", "samples": []}
+    report = {"phase": "start", "samples": [], "requested_count": particle_count}
     owner = runtime.controller
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + timeout
     old_entries = []
     idle_until = 0
 
@@ -32,8 +33,9 @@ def start(report_path):
             if phase == "start":
                 assert bpy.ops.acl.galaxy_preset() == {"FINISHED"}
                 roots = [o for o in bpy.context.scene.objects if o.acl_body.is_galaxy]
-                for root in roots:
-                    root.acl_body.particle_count = 1000
+                share, extra = divmod(particle_count, len(roots))
+                for index, root in enumerate(roots):
+                    root.acl_body.particle_count = share + (index < extra)
                 root = roots[0]
                 colors = {"DISK": (.9, .2, .1, .7), "HALO": (.1, .8, .3, .4),
                           "BULGE": (.3, .4, .9, .6)}
@@ -49,9 +51,16 @@ def start(report_path):
                 actual = {o["acl_component"]: list(o.color) for o in root.children}
                 assert all(abs(a-b) < 1e-6 for k, v in colors.items() for a, b in zip(actual[k], v))
                 report["colors"] = actual
+                cfg, bodies, _ = runtime.authored_scene(bpy.context.scene)
+                assert cfg.particle_count == particle_count
+                report["companion"] = [dataclasses.asdict(b) for b in bodies
+                                       if b.galaxy_id != bodies[0].galaxy_id]
+                assert report["companion"], "missing unchanged companion"
                 assert bpy.ops.acl.start() == {"FINISHED"}
                 report["phase"] = "initial"
             elif phase == "initial" and owner.presented_revision >= 1:
+                assert owner.simulation.count == particle_count
+                report["initial_count"] = owner.simulation.count
                 report["old_run"] = owner.run_id
                 old_entries = list(viewport._BATCHES.values())
                 next(o for o in bpy.context.scene.objects if o.acl_body.is_galaxy).acl_body.mass *= 1.1
@@ -60,6 +69,13 @@ def start(report_path):
                 report["samples"].append(snapshot())
                 assert not owner.failed, owner.error
                 if owner.run_id and owner.run_id != report["old_run"] and owner.presented_revision >= 1:
+                    assert owner.simulation.count == particle_count
+                    _, bodies, _ = runtime.authored_scene(bpy.context.scene)
+                    companion = [dataclasses.asdict(b) for b in bodies
+                                 if b.galaxy_id != bodies[0].galaxy_id]
+                    assert companion == report["companion"], "edit changed companion"
+                    report["companion_unchanged"] = True
+                    report["replacement_count"] = owner.simulation.count
                     held = [s for s in report["samples"] if not s["simulation"]]
                     assert len(held) >= 2 and held[-1]["draws"] > held[0]["draws"]
                     assert all(s["batches"] >= 1 and s["retired"] == 0 for s in held)
