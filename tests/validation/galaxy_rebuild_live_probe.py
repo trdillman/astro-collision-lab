@@ -7,6 +7,7 @@ from pathlib import Path
 
 def start(report_path, particle_count=2000, timeout=600):
     import dataclasses
+
     import bpy
     from astro_collision_lab import authoring, runtime, viewport
 
@@ -108,7 +109,7 @@ def start(report_path, particle_count=2000, timeout=600):
                     save()
                     return None
             return .01
-        except Exception:
+        except Exception:  # noqa: BLE001 - preserve timer failures in the qualification report
             report["error"] = traceback.format_exc()
             report["phase"] = "failed"
             save()
