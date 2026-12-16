@@ -148,6 +148,17 @@ class RuntimeLifecycleEdges(unittest.TestCase):
         sys.modules.pop("astro_collision_lab.runtime", None)
         self.temporary.cleanup()
 
+    def test_rebuild_preserves_frame_until_reset_or_failure(self):
+        self.make_live()
+        self.viewport.retire.reset_mock()
+        self.controller.reset(preserve_intent=True, preserve_frame=True)
+        self.viewport.retire.assert_not_called()
+        self.controller.fail(RuntimeError("preparation failed"))
+        self.viewport.retire.assert_called_once()
+        self.viewport.retire.reset_mock()
+        self.controller.reset()
+        self.viewport.retire.assert_called_once()
+
     def prepare_worker(self, *, play=True, receipt=None, returncode=None):
         marker = self.owned / "ready.json"
         if receipt is not None:

@@ -43,6 +43,13 @@ def retire():
     request_redraw()
 
 
+def has_presented_frame():
+    """Whether this GL context still owns a drawable prior presentation."""
+    context = current_context_key()
+    return any(key[0] == context and key not in _RETIRE and entry.get("presented")
+               for key, entry in _BATCHES.items())
+
+
 def shutdown():
     global _SHUTDOWN, _OWNER
     _SHUTDOWN = True
@@ -84,7 +91,17 @@ def _draw():
     try:
         _collect()
         owner = _OWNER
-        if owner is None or owner.simulation is None or bpy.context.scene != owner.scene:
+        if owner is None or owner.failed or bpy.context.scene != owner.scene:
+            return
+        if owner.simulation is None:
+            context = current_context_key()
+            for key, entry in tuple(_BATCHES.items()):
+                if key[0] == context and key not in _RETIRE and entry.get("presented"):
+                    region, view = bpy.context.region, bpy.context.region_data
+                    entry["batch"].draw(
+                        entry["count"], view_projection=_matrix(view.perspective_matrix),
+                        view_matrix=_matrix(view.view_matrix), viewport_size=(region.width, region.height),
+                        min_diameter_px=entry["size"], shaded=True, blend_mode=entry["blend_mode"])
             return
         if _SHUTDOWN:
             return
@@ -136,6 +153,9 @@ def _draw():
             view_matrix=_matrix(view.view_matrix), viewport_size=(region.width, region.height),
             min_diameter_px=settings.particle_size_px, shaded=True,blend_mode=settings.blend_mode,
         )
+        entry.update(presented=True, count=sim.count, size=settings.particle_size_px,
+                     blend_mode=settings.blend_mode)
+        _RETIRE.update(old for old in _BATCHES if old[0] == context and old != key)
         if owner.measurement_sync:
             # Acceptance measures completion of GL work; normal playback never glFinish-es.
             entry["batch"]._gl._call("glFinish", None, ())

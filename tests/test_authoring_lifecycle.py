@@ -74,7 +74,7 @@ def lifecycle():
         sources=(), error="", message="",
     )
 
-    def reset(*, preserve_intent=False):
+    def reset(*, preserve_intent=False, preserve_frame=False):
         owner.simulation = None
         owner.signature = None
         owner.sources = ()
@@ -156,7 +156,7 @@ def test_replaced_sources_refresh_preview_and_rebuild_owned_physics(lifecycle, c
     assert env.controller.simulation is None
     assert env.controller.intent == "PLAY"
     assert env.scene.as_pointer() in env.authoring._RESTARTS
-    env.controller.reset.assert_called_once_with(preserve_intent=True)
+    env.controller.reset.assert_called_once_with(preserve_intent=True, preserve_frame=True)
     env.controller.begin.assert_not_called()
 
 

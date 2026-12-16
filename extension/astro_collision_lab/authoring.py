@@ -181,10 +181,13 @@ def _sync_galaxy(root,scene):
         b.mass=p.mass*fraction;b.particle_count=count;b.radius=radius;b.scale_length=a
         b.thickness=p.thickness;b.toomre_q=p.toomre_q;b.rotation_fraction=p.rotation_fraction if kind=='DISK' else 0.
         b.seed=p.seed;b.velocity=p.velocity;b.spin=p.spin
-        if created:obj.color=(.25,.6,1.,1.) if kind=='DISK' else ((1.,.65,.25,1.) if kind=='BULGE' else (.08,.12,.2,.12))
+        if created:
+            default=(.25,.6,1.,1.) if kind=='DISK' else ((1.,.65,.25,1.) if kind=='BULGE' else (.08,.12,.2,.12))
+            obj.color=root.get('acl_component_color_'+kind, default)
         if created or obj.get('acl_guide_radius') != b.radius or obj.get('acl_guide_thickness') != b.thickness or obj.get('acl_guide_kind') != b.kind:
             _guide(obj)
-    for obj in existing.values():
+    for kind,obj in existing.items():
+        root['acl_component_color_'+kind] = list(obj.color)
         mesh=obj.data;bpy.data.objects.remove(obj,do_unlink=True)
         if mesh.users==0:bpy.data.meshes.remove(mesh)
 
@@ -232,12 +235,13 @@ def synchronize(scene):
             return
         _validate_group_membership(collection)
         # Update roots before capturing new children and their evaluated matrices.
-        for obj in tuple(collection.all_objects):
-            if obj.acl_body.is_galaxy and not obj.get('acl_component'):
-                key = _root_key(obj)
-                if _SIGNATURES.get(('root', obj.as_pointer())) != key:
-                    _sync_galaxy(obj, scene)
-                    _SIGNATURES[('root', obj.as_pointer())] = _root_key(obj)
+        roots = tuple(obj for obj in collection.all_objects
+                      if obj.acl_body.is_galaxy and not obj.get('acl_component'))
+        for obj in roots:
+            key = _root_key(obj)
+            if _SIGNATURES.get(('root', obj.as_pointer())) != key:
+                _sync_galaxy(obj, scene)
+                _SIGNATURES[('root', obj.as_pointer())] = _root_key(obj)
         for obj in tuple(collection.all_objects):
             p = obj.acl_body
             if p.native_primitive and p.enabled and not p.is_galaxy:
@@ -315,7 +319,7 @@ def flush():
                         controller.sources = tuple(objects)
                     continue
                 if owned and (controller.signature != signature or replaced):
-                    controller.reset(preserve_intent=True)
+                    controller.reset(preserve_intent=True, preserve_frame=True)
                 accept_snapshot(scene, config, bodies, objects)
                 scene.acl_settings.authoring_status = 'Preview - Galaxy isolation not validated for this model' if config.mode == 'GALAXY' else 'Preview'
                 if owned and controller.intent != 'STOPPED':
@@ -370,8 +374,10 @@ def pause_restart(scene):
 def draw():
     from .runtime import controller
     scene = bpy.context.scene
-    if controller.scene == scene and controller.simulation is not None:
-        return
+    if controller.scene == scene:
+        from . import viewport
+        if controller.simulation is not None or viewport.has_presented_frame():
+            return
     entries = _PREVIEWS.get(scene.as_pointer())
     if entries is None:
         return

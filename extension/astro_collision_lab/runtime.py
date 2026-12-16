@@ -265,7 +265,7 @@ class Controller:
             self.message = "Live" if play else "Paused"
             _ensure_timer()
             return
-        self.reset(preserve_intent=True)
+        self.reset(preserve_intent=True, preserve_frame=True)
         self.single_step_pending = self.intent == "STEP"
         # Termination is asynchronous. Keep the UI responsive while ensuring
         # that only one owned preparation worker can use the GPU at a time.
@@ -393,6 +393,7 @@ class Controller:
         self.failed = True
         if self.scene is not None:
             self.scene.acl_settings.authoring_status = self.message
+        viewport.retire()
         viewport.request_redraw()
 
     def advance(self):
@@ -460,7 +461,7 @@ class Controller:
         if self.playing and window is not None:
             self._wake_for_playback(window)
 
-    def reset(self, *, preserve_intent=False):
+    def reset(self, *, preserve_intent=False, preserve_frame=False):
         self._release_playback_timer()
         self._advance_in_flight = False
         scene, intent = self.scene, self.intent
@@ -472,7 +473,8 @@ class Controller:
             self.warm_log.close()
             self.warm_log = None
         self.pending = None
-        viewport.retire()
+        if not preserve_frame:
+            viewport.retire()
         if self.simulation is not None:
             self.simulation.close()
             self.simulation = None
@@ -638,7 +640,11 @@ def _request(context, intent):
     controller.scene = context.scene
     controller.intent = intent
     controller.single_step_pending = intent == "STEP"
-    controller.begin(context, play=intent == "PLAY")
+    try:
+        controller.begin(context, play=intent == "PLAY")
+    except Exception as error:
+        controller.fail(error)
+        raise
 
 
 def start(context):

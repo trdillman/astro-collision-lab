@@ -209,3 +209,22 @@ def test_untagged_enabled_child_cannot_inflate_compound_budget(authoring):
     group.link(extra)
     with pytest.raises(ValueError, match='[Cc]omponent|[Gg]alaxy'):
         authoring.synchronize(scene)
+
+
+def test_component_colors_survive_galaxy_type_round_trips(authoring):
+    scene, _group, root = galaxy_fixture(authoring)
+    children = {o['acl_component']: o for o in root.children}
+    children['DISK'].color = (.9, .2, .1, .7)
+    children['HALO'].color = (.1, .8, .3, .4)
+    root.acl_body.galaxy_type = 'ELLIPTICAL'
+    authoring.synchronize(scene)
+    children = {o['acl_component']: o for o in root.children}
+    children['BULGE'].color = (.3, .4, .9, .6)
+    root.acl_body.galaxy_type = 'DISK'
+    authoring.synchronize(scene)
+    root.acl_body.galaxy_type = 'LENTICULAR'
+    authoring.synchronize(scene)
+    children = {o['acl_component']: o for o in root.children}
+    assert tuple(children['DISK'].color) == (.9, .2, .1, .7)
+    assert tuple(children['HALO'].color) == (.1, .8, .3, .4)
+    assert tuple(children['BULGE'].color) == (.3, .4, .9, .6)
