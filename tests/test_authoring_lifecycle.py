@@ -71,7 +71,7 @@ def lifecycle():
         sources=(), error="", message="",
     )
 
-    def reset(*, preserve_intent=False):
+    def reset(*, preserve_intent=False, preserve_frame=False):
         owner.simulation = None
         owner.signature = None
         owner.sources = ()
@@ -153,8 +153,26 @@ def test_replaced_sources_refresh_preview_and_rebuild_owned_physics(lifecycle, c
     assert env.controller.simulation is None
     assert env.controller.intent == "PLAY"
     assert env.scene.as_pointer() in env.authoring._RESTARTS
-    env.controller.reset.assert_called_once_with(preserve_intent=True)
+    env.controller.reset.assert_called_once_with(preserve_intent=True, preserve_frame=True)
     env.controller.begin.assert_not_called()
+
+
+def test_start_snapshot_defers_new_geometry_and_preview_refresh_restores_full_points(lifecycle):
+    env = lifecycle
+    config, bodies, objects = env.scene.snapshot
+    resized = (replace(bodies[0], radius=bodies[0].radius * 2),)
+    env.authoring.accept_snapshot(env.scene, config, resized, objects, defer_preview=True)
+    entries = env.authoring._PREVIEWS[env.scene.as_pointer()]
+    entry = entries[env.source.as_pointer()]
+    assert entry["points"] is None
+    assert entry["batch"] is None
+    assert entry["sample"] == (resized[0], config)
+
+    env.authoring.accept_snapshot(env.scene, config, resized, objects)
+    restored = env.authoring._PREVIEWS[env.scene.as_pointer()][env.source.as_pointer()]
+    assert restored["key"] == entry["key"]
+    assert restored["points"].shape == (resized[0].particle_count, 3)
+    assert "sample" not in restored
 
 
 def test_equal_physics_refresh_preserves_pending_rebuild_deadline_and_cached_batch(lifecycle):

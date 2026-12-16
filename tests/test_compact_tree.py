@@ -2,13 +2,14 @@
 from dataclasses import replace
 
 import pytest
-from astro_collision_lab._vendor.astro_warp.product.tree import BarnesHutConfig
+
 from astro_collision_lab.compact_tree import (
     CompactBarnesHutRuntime,
     compact_tree_config,
     grown_node_capacity,
     reachable_node_bound,
 )
+from astro_collision_lab._vendor.astro_warp.product.tree import BarnesHutConfig
 
 
 def config(count=32, depth=16):
@@ -39,27 +40,90 @@ def test_capacity_reuses_allocation_and_fails_closed_at_budget():
         grown_node_capacity(17, 9_000_001)
 
 
-@pytest.mark.parametrize('free_nodes,expected_capacity', [(110, 101), (100, None)])
+@pytest.mark.parametrize("depth,ordered,radix", [(4, True, False), (16, False, False), (16, True, True)])
+def test_compact_sort_reuses_flags_and_maps_only_reachable_prefixes(depth, ordered, radix):
+    import numpy as np
+    wp = pytest.importorskip("warp")
+    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
+
+    class CPUContext:
+        device = "cpu"
+        def initialize(self):
+            wp.init()
+            self.wp = wp
+
+    count = 91
+    rng = np.random.default_rng(55)
+    positions = rng.normal(size=(count, 3)).astype(np.float32)
+    positions[:9] = positions[0]
+    positions[9:17] = positions[9]
+    ids = rng.permutation(count).astype(np.int64) if not ordered else np.arange(count, dtype=np.int64)
+    active = np.ones(count, np.int32)
+    active[::11] = 0
+    bodies = BodySet(positions=positions, velocities=np.zeros_like(positions), masses=np.ones(count),
+                     radii=np.zeros(count), active=active, stable_ids=ids)
+    rt = CompactBarnesHutRuntime(CPUContext(), config(count, depth))
+    try:
+        rt.load_bodies(bodies)
+        scratch = rt._arrays["compact_flags"].ptr
+        rt.rebuild_tree()
+        assert rt._arrays["compact_flags"].ptr == scratch
+        assert rt._compact_radix == radix
+        assert "radix_keys" not in rt._arrays and "radix_indices" not in rt._arrays
+        arrays = rt._arrays
+        sorted_keys = arrays["sorted_keys"].numpy()[:count]
+        sorted_ids = arrays["sorted_indices"].numpy()[:count]
+        keys = arrays["body_keys"].numpy()
+        expected_order = sorted(np.flatnonzero(active), key=lambda i: (keys[i], ids[i]))
+        np.testing.assert_array_equal(sorted_ids[:len(expected_order)], expected_order)
+        table = arrays["slot_nodes"].numpy().reshape(depth+1, count)
+        node = 0
+        for level in range(1, depth+1):
+            shift = 3*(depth-level)
+            prefixes = sorted_keys[:len(expected_order)] >> shift
+            parents, counts = np.unique(prefixes >> 3, return_counts=True)
+            sizes = dict(zip(parents, counts))
+            expected = np.full(count, -1, np.int32)
+            for prefix in np.unique(prefixes):
+                if sizes[prefix >> 3] > rt.config.leaf_capacity:
+                    node += 1
+                    expected[np.flatnonzero(prefixes == prefix)] = node
+            np.testing.assert_array_equal(table[level], expected)
+        assert rt.storage_status()["actual_nodes"] == node + 1
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize('free_bytes,expected_capacity,packed', [
+    (110*128, 101, True), (101*124, 101, False), (100*124, None, False),
+])
 def test_growth_uses_exact_requirement_when_only_spare_headroom_exceeds_gpu_budget(
-        free_nodes, expected_capacity):
+        free_bytes, expected_capacity, packed):
     from types import SimpleNamespace
 
     allocations = []
     old_array = SimpleNamespace(dtype='float32')
 
     class FakeWarp:
+        vec4 = object()
+
         def get_device(self, device):
             return SimpleNamespace(is_cuda=True,
-                                   free_memory=64*1024*1024 + free_nodes*124)
+                                   free_memory=64*1024*1024 + free_bytes)
         def zeros(self, count, *, dtype, device):
             allocations.append(count)
-            return SimpleNamespace(dtype=dtype)
+            return SimpleNamespace(dtype=dtype, ptr=1024)
+
+        def array(self, **view):
+            return SimpleNamespace(**view)
 
     runtime = CompactBarnesHutRuntime(SimpleNamespace(device='fake:0'), config())
     runtime._wp = FakeWarp()
     runtime._total_nodes = 100
     runtime._compact_growths = 1
-    runtime._arrays = dict.fromkeys(['node_mass', 'walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal'], old_array)
+    runtime._arrays = {name: old_array for name in [
+        'node_mass', 'walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal']}
+    runtime._arrays['walk_storage'] = old_array
     if expected_capacity is None:
         with pytest.raises(MemoryError, match='additional GPU bytes'):
             runtime._grow_node_pool(101)
@@ -69,7 +133,15 @@ def test_growth_uses_exact_requirement_when_only_spare_headroom_exceeds_gpu_budg
     else:
         runtime._grow_node_pool(101)
         assert runtime.total_nodes == expected_capacity
-        assert allocations and set(allocations) == {expected_capacity}
+        if not packed:
+            assert 'walk_storage' not in runtime._arrays
+            assert allocations == [expected_capacity] * 5
+            return
+        assert allocations == [expected_capacity, (expected_capacity, 4)]
+        owner = runtime._arrays['walk_storage']
+        for index, name in enumerate(('walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal')):
+            view = runtime._arrays[name]
+            assert (view.ptr, view.strides, view.shape) == (owner.ptr + 16*index, (64,), (expected_capacity,))
 
 
 @pytest.mark.parametrize('count,depth', [(8, 16), (32, 9), (32, 16)])
@@ -77,8 +149,8 @@ def test_growth_uses_exact_requirement_when_only_spare_headroom_exceeds_gpu_budg
 def test_compact_cpu_runtime_preserves_direct_force_and_updates(count, depth, wide, quadrupoles):
     wp = pytest.importorskip('warp')
     import numpy as np
-    from astro_collision_lab._vendor.astro_warp.product.nbody import Precision
     from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
+    from astro_collision_lab._vendor.astro_warp.product.nbody import Precision
 
     class CPUContext:
         device = 'cpu'
@@ -118,8 +190,8 @@ def test_compact_cpu_runtime_preserves_direct_force_and_updates(count, depth, wi
 def test_compact_cpu_matches_original_tree_for_edge_topologies(case, depth):
     wp = pytest.importorskip('warp')
     import numpy as np
-    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
     from astro_collision_lab._vendor.astro_warp.product.tree import BarnesHutRuntime
+    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
 
     class CPUContext:
         device = 'cpu'
@@ -236,154 +308,3 @@ def test_topology_growth_preserves_particle_arrays_and_retains_the_new_pool():
         assert runtime.step_index == 0
     finally:
         runtime.close()
-
-
-
-@pytest.mark.parametrize('count', [40, 1000])
-@pytest.mark.parametrize('case', ['random', 'disk', 'coincident', 'clustered', 'inactive'])
-@pytest.mark.parametrize('wide,quadrupoles', [(False, True), (True, True), (False, False)])
-def test_compact_walk_is_bit_identical_to_the_vendor_walk(count, case, wide, quadrupoles):
-    """The add-on walk reorders loads only; every force must equal the vendor's exactly."""
-    wp = pytest.importorskip('warp')
-    import numpy as np
-    from astro_collision_lab._vendor.astro_warp.product.nbody import Precision
-    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
-    from astro_collision_lab._vendor.astro_warp.product.tree import BarnesHutRuntime
-
-    class CPUContext:
-        device = 'cpu'
-        def initialize(self):
-            wp.init()
-            self.wp = wp
-
-    rng = np.random.default_rng(7000 + count)
-    positions = rng.normal(size=(count, 3)).astype(np.float32)
-    if case == 'disk':
-        radius = rng.exponential(1.0, count)
-        angle = rng.uniform(0, 2 * np.pi, count)
-        positions = np.stack([radius * np.cos(angle), radius * np.sin(angle),
-                              rng.normal(0, 0.05, count)], axis=1).astype(np.float32)
-    elif case == 'coincident':
-        positions[:] = 0
-    elif case == 'clustered':
-        positions[:count // 2] *= 0.00001
-    active = np.ones(count, np.int32)
-    if case == 'inactive':
-        active[rng.random(count) < 0.4] = 0
-    masses = rng.uniform(0.5, 1.5, count).astype(np.float32) / count
-    bodies = BodySet(positions=positions, velocities=np.zeros_like(positions), masses=masses,
-                     radii=np.zeros(count, np.float32), active=active,
-                     stable_ids=np.arange(count, dtype=np.int64))
-    cfg = replace(config(count, 16), quadrupoles=quadrupoles,
-                  precision=Precision.FLOAT64 if wide else Precision.FLOAT32)
-    original = BarnesHutRuntime(CPUContext(), cfg)
-    compact = CompactBarnesHutRuntime(CPUContext(), cfg)
-    try:
-        original.load_bodies(bodies)
-        launched = []
-        real_launch = wp.launch
-
-        def spy(kernel, *a, **kw):
-            launched.append(getattr(kernel, 'key', kernel))
-            return real_launch(kernel, *a, **kw)
-
-        wp.launch = spy
-        try:
-            compact.load_bodies(bodies)
-        finally:
-            wp.launch = real_launch
-        assert compact._require_compact().acceleration_walk.key in launched
-        assert compact._require_kernels().tree_acceleration_walk.key not in launched
-        # Reference: the vendor walk kernel over the very same compact walk list.
-        arrays = compact._arrays
-        reference = wp.zeros_like(arrays['accelerations'])
-        diag = wp.zeros_like(arrays['diag'])
-        wp.launch(compact._require_kernels().tree_acceleration_walk, dim=count, inputs=[
-            arrays['sorted_indices'], count, cfg.gravitational_constant, cfg.softening,
-            cfg.theta, cfg.max_depth, cfg.leaf_capacity, compact.total_nodes,
-            int(cfg.quadrupoles), arrays['walk_bodies'], arrays['walk_offsets'],
-            arrays['walk_links'], arrays['walk_cells'], arrays['walk_mass_diagonal'],
-            arrays['walk_off_diagonal'], reference, diag], device='cpu')
-        np.testing.assert_array_equal(arrays['accelerations'].numpy(), reference.numpy())
-        walked = compact._arrays['diag'].numpy()
-        assert int(diag.numpy()[4]) > 0 or not active.any()
-        assert not walked[3]
-        # And the compact tree still agrees with the vendor tree to rounding.
-        np.testing.assert_allclose(arrays['accelerations'].numpy(),
-                                   original._arrays['accelerations'].numpy(),
-                                   rtol=2e-4 if not wide else 1e-12, atol=1e-6 if not wide else 1e-14)
-    finally:
-        original.close()
-        compact.close()
-
-@pytest.mark.parametrize('case', ['random', 'coincident', 'ties', 'inactive', 'all_inactive'])
-@pytest.mark.parametrize('count,depth', [(1, 16), (37, 16), (300, 9), (1000, 16)])
-def test_compact_sort_reproduces_the_vendor_order_without_a_bitonic_network(case, count, depth):
-    """Morton key, then stable id: the vendor bitonic order, from one stable radix sort."""
-    wp = pytest.importorskip('warp')
-    import numpy as np
-    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
-    from astro_collision_lab._vendor.astro_warp.product.tree import BarnesHutRuntime
-
-    class CPUContext:
-        device = 'cpu'
-        def initialize(self):
-            wp.init()
-            self.wp = wp
-
-    rng = np.random.default_rng(9100 + count + depth)
-    positions = rng.normal(size=(count, 3)).astype(np.float32)
-    if case == 'coincident':
-        positions[:] = 0.25
-    elif case == 'ties':
-        positions = rng.integers(0, 3, size=(count, 3)).astype(np.float32)
-    active = np.ones(count, np.int32)
-    if case == 'inactive':
-        active[rng.random(count) < 0.5] = 0
-    elif case == 'all_inactive':
-        active[:] = 0
-    # Stable ids deliberately disagree with index order, so ties expose the tie-break.
-    stable_ids = rng.permutation(count * 3)[:count].astype(np.int64)
-
-    def bodies(ids):
-        return BodySet(positions=positions, velocities=np.zeros_like(positions),
-                       masses=np.full(count, 1 / count, np.float32),
-                       radii=np.zeros(count, np.float32), active=active, stable_ids=ids)
-
-    original = BarnesHutRuntime(CPUContext(), config(count, depth))
-    compact = CompactBarnesHutRuntime(CPUContext(), config(count, depth))
-    try:
-        for ids in (stable_ids, stable_ids[::-1].copy()):
-            original.load_bodies(bodies(ids))
-            compact.load_bodies(bodies(ids))
-            for name in ('sorted_keys', 'sorted_indices', 'body_keys'):
-                np.testing.assert_array_equal(compact._arrays[name].numpy(),
-                                              original._arrays[name].numpy(), err_msg=name)
-            launched = []
-            kernels = compact._require_kernels()
-            real_launch = wp.launch
-
-            def spy(kernel, *a, launched=launched, real_launch=real_launch, **kw):
-                launched.append(kernel)
-                return real_launch(kernel, *a, **kw)
-
-            wp.launch = spy
-            try:
-                compact.rebuild_tree()
-            finally:
-                wp.launch = real_launch
-            assert kernels.bitonic_step not in launched
-            original.rebuild_tree()
-            for name in ('sorted_keys', 'sorted_indices'):
-                np.testing.assert_array_equal(compact._arrays[name].numpy(),
-                                              original._arrays[name].numpy(), err_msg=name)
-        snapshot = original.snapshot() if hasattr(original, 'snapshot') else None
-        if snapshot is not None:
-            compact.restore_snapshot(snapshot)
-            compact.rebuild_tree()
-            original.rebuild_tree()
-            np.testing.assert_array_equal(compact._arrays['sorted_indices'].numpy(),
-                                          original._arrays['sorted_indices'].numpy())
-    finally:
-        original.close()
-        compact.close()

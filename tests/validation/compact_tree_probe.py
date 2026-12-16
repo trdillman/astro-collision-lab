@@ -12,9 +12,9 @@ from dataclasses import asdict
 
 def run_compact_tree_probe(device_context):
     import numpy as np
-    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
-    from astro_collision_lab._vendor.astro_warp.product.tree import BarnesHutConfig, BarnesHutRuntime
     from astro_collision_lab.compact_tree import CompactBarnesHutRuntime
+    from astro_collision_lab._vendor.astro_warp.product.tree import BarnesHutConfig, BarnesHutRuntime
+    from astro_collision_lab._vendor.astro_warp.product.sampling import BodySet
 
     device_context.initialize()
     wp = device_context.wp
@@ -67,18 +67,19 @@ def run_compact_tree_probe(device_context):
                 actual_pool_bytes = sum(array.size * wp.types.type_size_in_bytes(array.dtype)
                     for name, array in compact._arrays.items()
                     if (name.startswith('node_') and name != 'node_cursor') or
-                    name in ('walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal'))
+                    name == 'walk_storage' or ('walk_storage' not in compact._arrays and
+                    name in ('walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal')))
                 if actual_pool_bytes != status['node_storage_bytes']:
                     raise AssertionError('reported node storage does not match allocated arrays')
-                rows.append({'case': case, 'depth': depth, 'count': count,
-                                 'max_force_difference': max_force_difference,
-                                 'max_position_difference': float(np.max(np.abs(lhs-rhs))),
-                                 'initial_storage': before, 'storage': status,
-                                 'allocated_pool_bytes': actual_pool_bytes,
-                                 'diagnostics': asdict(diag)})
+                rows.append(dict(case=case, depth=depth, count=count,
+                                 max_force_difference=max_force_difference,
+                                 max_position_difference=float(np.max(np.abs(lhs-rhs))),
+                                 initial_storage=before, storage=status,
+                                 allocated_pool_bytes=actual_pool_bytes,
+                                 diagnostics=asdict(diag)))
             finally:
                 original.close()
                 compact.close()
-    return {'passed': True, 'device': str(device), 'device_name': device.name,
-                'warp_version': wp.__version__, 'precision': 'float32', 'cases': rows,
-                'limits': 'Small deterministic CUDA parity probes; no large-count performance claim.'}
+    return dict(passed=True, device=str(device), device_name=device.name,
+                warp_version=wp.__version__, precision='float32', cases=rows,
+                limits='Small deterministic CUDA parity probes; no large-count performance claim.')

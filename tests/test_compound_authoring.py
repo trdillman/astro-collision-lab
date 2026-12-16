@@ -41,6 +41,7 @@ class Object(dict):
         self.data = data
         self.type = 'MESH' if data is not None else 'EMPTY'
         self.acl_body = settings()
+        self.removed = False
         self.children = []
         self.users_collection = []
         self._parent = None
@@ -48,6 +49,16 @@ class Object(dict):
 
     def as_pointer(self):
         return id(self)
+
+    @property
+    def acl_body(self):
+        if self.removed:
+            raise ReferenceError('StructRNA of type Object has been removed')
+        return self._acl_body
+
+    @acl_body.setter
+    def acl_body(self, value):
+        self._acl_body = value
 
     @property
     def parent(self):
@@ -89,6 +100,7 @@ def authoring():
         obj.parent = None
         for collection in tuple(obj.users_collection):
             collection.unlink(obj)
+        obj.removed = True
 
     fake.data.objects.remove = remove
     package = ModuleType('compound_test_package')
@@ -135,6 +147,38 @@ def test_managed_physical_override_is_restored_without_overwriting_color(authori
     assert child.acl_body.particle_count == 10000
     assert child.acl_body.velocity == (0., 0., 0.)
     assert child.color == (.9, .2, .1, .7)
+
+
+def test_galaxy_type_retains_authored_component_colors(authoring):
+    scene, _group, root = galaxy_fixture(authoring)
+
+    def components():
+        return {obj['acl_component']: obj for obj in root.children}
+
+    disk_color = (.9, .2, .1, .7)
+    bulge_color = (.8, .25, .55, .6)
+    halo_color = (.35, .08, .1, .15)
+    components()['DISK'].color = disk_color
+    components()['HALO'].color = halo_color
+
+    root.acl_body.galaxy_type = 'ELLIPTICAL'
+    authoring.synchronize(scene)
+    assert set(components()) == {'BULGE', 'HALO'}
+    assert tuple(components()['BULGE'].color) == disk_color
+    assert tuple(components()['HALO'].color) == halo_color
+    components()['BULGE'].color = bulge_color
+
+    root.acl_body.galaxy_type = 'DISK'
+    authoring.synchronize(scene)
+    assert set(components()) == {'DISK', 'HALO'}
+    assert tuple(components()['DISK'].color) == disk_color
+
+    root.acl_body.galaxy_type = 'LENTICULAR'
+    authoring.synchronize(scene)
+    assert tuple(components()['BULGE'].color) == bulge_color
+    assert tuple(components()['DISK'].color) == disk_color
+    assert tuple(components()['HALO'].color) == halo_color
+    assert sum(obj.acl_body.particle_count for obj in root.children) == root.acl_body.particle_count
 
 
 def test_duplicate_component_tag_rejects_before_mutating_existing_children(authoring):
@@ -209,3 +253,22 @@ def test_untagged_enabled_child_cannot_inflate_compound_budget(authoring):
     group.link(extra)
     with pytest.raises(ValueError, match=r'[Cc]omponent|[Gg]alaxy'):
         authoring.synchronize(scene)
+
+
+def test_component_colors_survive_galaxy_type_round_trips(authoring):
+    scene, _group, root = galaxy_fixture(authoring)
+    children = {o['acl_component']: o for o in root.children}
+    children['DISK'].color = (.9, .2, .1, .7)
+    children['HALO'].color = (.1, .8, .3, .4)
+    root.acl_body.galaxy_type = 'ELLIPTICAL'
+    authoring.synchronize(scene)
+    children = {o['acl_component']: o for o in root.children}
+    children['BULGE'].color = (.3, .4, .9, .6)
+    root.acl_body.galaxy_type = 'DISK'
+    authoring.synchronize(scene)
+    root.acl_body.galaxy_type = 'LENTICULAR'
+    authoring.synchronize(scene)
+    children = {o['acl_component']: o for o in root.children}
+    assert tuple(children['DISK'].color) == (.9, .2, .1, .7)
+    assert tuple(children['HALO'].color) == (.1, .8, .3, .4)
+    assert tuple(children['BULGE'].color) == (.3, .4, .9, .6)

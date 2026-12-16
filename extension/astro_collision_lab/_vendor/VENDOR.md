@@ -44,3 +44,11 @@ Astro Warp was not re-vendored. Only the vendored Warp version constants were up
 `product/model.py` (`DeviceDescriptor.required_warp_version`). The existing runtime version
 checks (`warp_version_compatible`) are already a same-major, minor-floor comparison and were
 left unchanged.
+
+## Galaxy adapter changes
+
+The feature integration also changes `product/tree.py`: it caches monotonic stable-ID
+eligibility, accepts the Galaxy walk block size, and splits queued CUDA submission
+from synchronized validation. The Galaxy/compact adapters use these hooks; force
+comparison probes remain regression checks rather than scientific qualification.
+The additional diff from the 0.3.0 tree is recorded in `galaxy-tree-delta.patch`.

@@ -60,7 +60,7 @@ def verify_archive(data: bytes, sha256: str) -> zipfile.ZipFile:
         # "\\" into "/" in .filename, which would hide a hostile backslash.
         name = info.orig_filename
         path = pathlib.PurePosixPath(name)
-        if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name:
+        if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name or "\x00" in name:
             raise WheelError("unsafe archive entry: " + name)
         parts = path.parts
         if len(parts) > 1 and parts[0].endswith(".data") and parts[1] in ("purelib", "platlib"):

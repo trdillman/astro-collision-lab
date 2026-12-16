@@ -8,28 +8,20 @@ import dataclasses
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import time
 import uuid
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import bpy
 
 from . import viewport
-from .interaction import (
-    code_fingerprint,
-    equilibrium_signature,
-    kernel_identity,
-    marker_valid,
-    physical_signature,
-    resolve_mode,
-    runtime_identity,
-    same_sources,
-    warmup_identity,
-)
 from .simulation import AstroCollisionSimulation, BodySpec, SimulationConfig, validate_scene
+from .interaction import (physical_signature, equilibrium_signature, resolve_mode,
+                          code_fingerprint, marker_valid, kernel_identity, warmup_identity,
+                          runtime_identity, same_sources)
 
 
 def authored_scene(scene, *, validate=True):
@@ -168,6 +160,7 @@ class Controller:
         self.error = ""
         self.revision = 0
         self.presented_revision = -1
+        self._advance_in_flight = False
         self.run_id = ""
         self.measurement_sync = False
         self.measurements = []
@@ -176,6 +169,7 @@ class Controller:
         self.warm_log = None
         self.pending = None
         self.last_presented = None
+        self._playback_timer = None
         self.step_started = None
         self.signature = None
         self.single_step_pending = False
@@ -225,6 +219,9 @@ class Controller:
         viewport.attach(self)
 
     def begin(self, context, *, play=True):
+        self.finish_advance()
+        if not play:
+            self._release_playback_timer()
         scene = context.scene
         if self.scene is not None and self.scene != scene:
             self.reset()
@@ -246,11 +243,13 @@ class Controller:
             raise
         signature = _signature(config, bodies)
         if editor is not None:
-            editor.accept_snapshot(scene, config, bodies, objects)
+            # The live viewport takes over after Start. Build missing preview
+            # points only if the authoring viewport actually draws them.
+            editor.accept_snapshot(scene, config, bodies, objects, defer_preview=True)
         play = self.intent == "PLAY"
         self.single_step_pending = self.intent == "STEP"
         if self.warming is not None and self.pending is not None:
-            old_scene, _old_config, _old_bodies, _objects, _play, marker, owned = self.pending
+            old_scene, old_config, old_bodies, _objects, _play, marker, owned = self.pending
             if old_scene == scene and self.request_key == kernel_identity(
                     config, code_fingerprint=code_fingerprint(Path(__file__).parent),
                     runtime=self.pending_identity["runtime"])["request_id"]:
@@ -266,7 +265,7 @@ class Controller:
             self.message = "Live" if play else "Paused"
             _ensure_timer()
             return
-        self.reset(preserve_intent=True)
+        self.reset(preserve_intent=True, preserve_frame=True)
         self.single_step_pending = self.intent == "STEP"
         # Termination is asynchronous. Keep the UI responsive while ensuring
         # that only one owned preparation worker can use the GPU at a time.
@@ -385,6 +384,7 @@ class Controller:
 
 
     def fail(self, error):
+        self._release_playback_timer()
         self.error = f"{type(error).__name__}: {error}"
         self.message = "Stopped: " + self.error
         self.playing = False
@@ -393,17 +393,54 @@ class Controller:
         self.failed = True
         if self.scene is not None:
             self.scene.acl_settings.authoring_status = self.message
+        viewport.retire()
         viewport.request_redraw()
 
     def advance(self):
         if self.simulation is None:
             raise RuntimeError("Initialize the simulation first")
+        if self._advance_in_flight:
+            return
         self.step_started = time.perf_counter()
-        self.simulation.step()
-        self.revision += 1
+        if self.playing and getattr(self.simulation, "supports_queued_step", False) is True:
+            self.simulation.queue_viewport_step()
+            self._advance_in_flight = True
+        else:
+            self.simulation.step()
+            self.revision += 1
         viewport.request_redraw()
 
-    def on_presented(self, revision, count, draw_start, packed, finished):
+    def finish_advance(self):
+        if self._advance_in_flight:
+            self._advance_in_flight = False
+            try:
+                self.simulation.finish_viewport_step()
+            except Exception as error:
+                self.fail(error)
+                raise
+            self.revision += 1
+
+    def _wake_for_playback(self, window):
+        # A window event wakes Blender's event loop between GPU presentations.
+        # The application timer alone owns simulation steps and edit reconciliation.
+        if self._playback_timer is not None:
+            manager, previous, _ = self._playback_timer
+            if previous == window or previous in tuple(manager.windows):
+                return
+            # Blender retired the old window along with its event timers.
+            self._playback_timer = None
+        manager = bpy.context.window_manager
+        timer = manager.event_timer_add(1 / 120, window=window)
+        self._playback_timer = (manager, window, timer)
+
+    def _release_playback_timer(self):
+        owned, self._playback_timer = self._playback_timer, None
+        if owned is not None:
+            manager, window, timer = owned
+            if window in tuple(manager.windows):
+                manager.event_timer_remove(timer)
+
+    def on_presented(self, revision, count, draw_start, packed, finished, window=None):
         if revision <= self.presented_revision:
             return
         if revision > 0:
@@ -412,6 +449,7 @@ class Controller:
                 "revision": revision, "active_count": self.simulation.count, "displayed_count": count,
                 "physical_time": self.simulation.physical_time,
                 "solver_ms": self.simulation.stats.get("last_step_ms"),
+                "solver_timing": self.simulation.stats.get("step_timing", "synchronous"),
                 "pack_ms": (packed-draw_start)*1000, "draw_ms": (finished-packed)*1000,
                 "frame_interval_ms": interval,
                 "end_to_end_ms": None if self.step_started is None else (finished-self.step_started)*1000,
@@ -420,8 +458,12 @@ class Controller:
                 del self.measurements[:1000]
         self.last_presented = finished
         self.presented_revision = revision
+        if self.playing and window is not None:
+            self._wake_for_playback(window)
 
-    def reset(self, *, preserve_intent=False):
+    def reset(self, *, preserve_intent=False, preserve_frame=False):
+        self._release_playback_timer()
+        self._advance_in_flight = False
         scene, intent = self.scene, self.intent
         self.playing = False
         if self.warming is not None:
@@ -431,7 +473,8 @@ class Controller:
             self.warm_log.close()
             self.warm_log = None
         self.pending = None
-        viewport.retire()
+        if not preserve_frame:
+            viewport.retire()
         if self.simulation is not None:
             self.simulation.close()
             self.simulation = None
@@ -489,7 +532,7 @@ def _tick_validation():
         current = (config.mode == "GALAXY"
                    and equilibrium_signature(config, bodies)
                    == job["identity"]["signature"])
-    except Exception:  # noqa: BLE001 - any authoring failure means the result is not current
+    except Exception:
         current = False
     if not current:
         scene.acl_settings.authoring_status = "Isolation result stale; current model is not validated"
@@ -521,6 +564,11 @@ def _stop_validation():
 
 def _tick():
     try:
+        # A hidden viewport cannot consume revisions. Stop generating window
+        # events after a second without a new draw. Presentation rearms them.
+        if (controller._playback_timer is not None and controller.last_presented is not None
+                and time.perf_counter() - controller.last_presented > 1.0):
+            controller._release_playback_timer()
         editor = _editor()
         # A source edit must be reconciled before another old-state step or a
         # warmup result is published, including the short preview throttle.
@@ -573,7 +621,7 @@ def _tick():
         if controller.playing or controller.warming is not None or controller.single_step_pending:
             return .001
         return None
-    except Exception as error:  # noqa: BLE001 - Blender timer must route any failure to controller.fail
+    except Exception as error:
         controller.fail(error)
         return None
 
@@ -592,7 +640,11 @@ def _request(context, intent):
     controller.scene = context.scene
     controller.intent = intent
     controller.single_step_pending = intent == "STEP"
-    controller.begin(context, play=intent == "PLAY")
+    try:
+        controller.begin(context, play=intent == "PLAY")
+    except Exception as error:
+        controller.fail(error)
+        raise
 
 
 def start(context):
@@ -600,6 +652,8 @@ def start(context):
 
 
 def pause(context):
+    controller._release_playback_timer()
+    controller.finish_advance()
     editor = _editor()
     if editor is not None:
         editor.pause_restart(None)

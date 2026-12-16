@@ -10,7 +10,6 @@ Do not enable postponed annotations: Blender must evaluate RNA property calls.
 import math
 import threading
 import uuid
-from typing import ClassVar
 
 import bpy
 from bpy.props import (
@@ -21,7 +20,7 @@ from bpy.props import (
     IntProperty,
     PointerProperty,
 )
-from bpy.types import Menu, Operator, Panel, PropertyGroup
+from bpy.types import Operator, Panel, PropertyGroup, Menu
 
 from .preset_specs import galaxy_collision, moon_collision
 
@@ -204,7 +203,7 @@ def _runtime_action(operator, context, action):
         result = getattr(runtime, action)(context)
         if isinstance(result, set) and ("CANCELLED" in result or "FINISHED" in result):
             return result
-    except Exception as exc:  # noqa: BLE001 - surface any runtime error to the operator report
+    except Exception as exc:
         operator.report({"ERROR"}, f"{action.replace('_', ' ').title()}: {exc}")
         return {"CANCELLED"}
     return {"FINISHED"}
@@ -217,7 +216,7 @@ def _runtime_status():
         if controller is None:
             return {"state": "Not initialized"}
         return controller.status()
-    except Exception as exc:  # noqa: BLE001 - status panel must show any error instead of raising in draw
+    except Exception as exc:
         return {"error": str(exc)}
 
 
@@ -359,10 +358,12 @@ class ACLSceneSettings(PropertyGroup):
     tree_storage: EnumProperty(
         update=_source_changed, name="Tree storage", default="STRIDED",
         items=(
-            ("STRIDED", "Reserved", "Original fixed slots per level; captured GPU submission"),
-            ("COMPACT", "Compact", "Allocate occupied reachable nodes and grow reusable buffers; "
-             "synchronized allocation checks, without captured GPU submission"),
+            ("STRIDED", "Strided (Default)", "Reserves fixed tree slots at each level and replays GPU work "
+             "with a CUDA graph"),
+            ("COMPACT", "Compact (Lower Memory)", "Stores only reachable tree nodes to reduce solver GPU "
+             "memory. Solver steps can take longer"),
         ),
+        description="Choose how the Galaxy solver stores its tree. Changing this setting rebuilds the initial state",
     )
     blend_mode: EnumProperty(update=_appearance_changed, name="Particle blending",items=(
         ("OPAQUE","Opaque","Solid point surfaces; source alpha is ignored"),
@@ -431,11 +432,11 @@ class ACLPreferences(bpy.types.AddonPreferences):
 class ACL_OT_add_source(Operator):
     bl_idname="acl.add_source"
     bl_label="Add Astro Primitive"
-    bl_options: ClassVar[set[str]]={"REGISTER","UNDO"}
+    bl_options={"REGISTER","UNDO"}
     kind: EnumProperty(items=tuple((k,n,"") for k,n in (("GALAXY","Galaxy"),("SPHERE","Planet / Impactor"),("DISK","Stellar Disk"),("BULGE","Stellar Bulge"),("HALO","Dark Matter Halo"))))
 
     def execute(self,context):
-        from .authoring import add_component, add_galaxy
+        from .authoring import add_galaxy,add_component
         if self.kind=="GALAXY":
             add_galaxy(context)
             context.scene.acl_settings.mode="GALAXY"
@@ -464,7 +465,7 @@ class ACL_OT_moon_preset(Operator):
     bl_idname = "acl.moon_preset"
     bl_label = "Moon Collision"
     bl_description = "Create a new 100,000-particle impact source group from two spheres"
-    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
@@ -473,7 +474,7 @@ class ACL_OT_moon_preset(Operator):
     def execute(self, context):
         try:
             _author_preset(context, moon_collision())
-        except Exception as exc:  # noqa: BLE001 - surface any authoring error to the operator report
+        except Exception as exc:
             self.report({"ERROR"}, f"Could not author impact: {exc}")
             return {"CANCELLED"}
         self.report({"INFO"}, "Authored 100,000 requested particles across two spheres. Edit with G / R / S, then Start.")
@@ -484,7 +485,7 @@ class ACL_OT_galaxy_preset(Operator):
     bl_idname = "acl.galaxy_preset"
     bl_label = "Galaxy Collision"
     bl_description = "Create a new 100,000-particle collisionless source group with two disks and two halos"
-    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
@@ -492,7 +493,7 @@ class ACL_OT_galaxy_preset(Operator):
 
     def execute(self, context):
         try:
-            from .authoring import _sync_galaxy, add_galaxy
+            from .authoring import add_galaxy,_sync_galaxy
             recipe = galaxy_collision()
             c=_new_source_collection(context.scene,recipe.name)
             c["acl_preset"] = "GALAXY"
@@ -521,7 +522,7 @@ class ACL_OT_galaxy_preset(Operator):
                 roots.append(root)
             context.view_layer.update()
             _set_active_sources(context,roots)
-        except Exception as exc:  # noqa: BLE001 - surface any authoring error to the operator report
+        except Exception as exc:
             self.report({"ERROR"}, f"Could not author galaxies: {exc}")
             return {"CANCELLED"}
         self.report({"INFO"}, "Authored 100,000 requested particles across four sources. Galaxy isolation is not validated; use Validate Galaxy Isolation to check this model.")
@@ -532,7 +533,7 @@ class ACL_OT_build_from_selection(Operator):
     bl_idname = "acl.build_from_selection"
     bl_label = "Build From Selection"
     bl_description = "Use selected meshes as bounding-sphere proxies in a new source group; mesh surfaces are not simulated"
-    bl_options: ClassVar[set[str]] = {"REGISTER", "UNDO"}
+    bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context):
@@ -588,14 +589,14 @@ class ACL_OT_validate_isolation(Operator):
         try:
             from .runtime import controller
             return controller.simulation is None and controller.warming is None and not controller.deferred
-        except Exception:  # noqa: BLE001 - poll must never raise
+        except Exception:
             return False
 
     def execute(self, context):
         from .runtime import controller
         try:
             controller.validate_isolation(context)
-        except Exception as exc:  # noqa: BLE001 - surface any validation error to the operator report
+        except Exception as exc:
             self.report({"ERROR"}, f"Isolation validation: {exc}")
             return {"CANCELLED"}
         return {"FINISHED"}
@@ -605,7 +606,7 @@ class ACL_OT_balance_sampling(Operator):
     bl_idname="acl.balance_sampling"
     bl_label="Balance Sampling"
     bl_description=("Redistribute the existing particle total over active impact spheres by world volume; changes counts only")
-    bl_options: ClassVar[set[str]]={"REGISTER","UNDO"}
+    bl_options={"REGISTER","UNDO"}
 
     @classmethod
     def poll(cls,context):
@@ -635,7 +636,7 @@ class ACL_OT_balance_sampling(Operator):
                 for obj,count in zip(objects,previous,strict=True):
                     obj.acl_body.particle_count=count
                 raise
-        except Exception as exc:  # noqa: BLE001 - surface any balancing error to the operator report
+        except Exception as exc:
             self.report({"ERROR"},f"Balance Sampling: {exc}")
             return {"CANCELLED"}
         self.report({"INFO"},f"Sampling updated; {total:,} total retained; spacing ratio {ratio:.5f}. Playback rebuilds automatically if active.")

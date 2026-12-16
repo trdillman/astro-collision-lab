@@ -70,6 +70,17 @@ def circular_curve(spec, group, G, eps, np):
     return curve
 
 
+def _bin_groups(bins, count, np):
+    """Group once while retaining the original RNG order within each bin."""
+    order = np.argsort(bins, kind="stable")
+    ends = np.cumsum(np.bincount(bins, minlength=count))
+    start = 0
+    for index, end in enumerate(ends):
+        if end > start:
+            yield index, order[start:end]
+        start = end
+
+
 def vertical_dispersion(spec,group,r,z,grid,surface,G,eps,np):
     """Vertical Jeans support of the declared sech-squared density profile.
 
@@ -93,8 +104,8 @@ def vertical_dispersion(spec,group,r,z,grid,surface,G,eps,np):
     integral[:,:-1]=np.cumsum(((f[:,1:]+f[:,:-1])*.5*np.diff(height)[None,:])[:,::-1],axis=1)[:,::-1]
     sigma2=integral/density[None,:]
     bins=np.clip(np.searchsorted(grid,r),0,len(grid)-1);out=np.empty(len(r))
-    for k in np.unique(bins):
-        ix=np.flatnonzero(bins==k);out[ix]=np.interp(abs(z[ix])/z0,u,sigma2[k])
+    for k, ix in _bin_groups(bins, len(grid), np):
+        out[ix]=np.interp(abs(z[ix])/z0,u,sigma2[k])
     return np.sqrt(np.maximum(out,0))
 
 
@@ -286,8 +297,8 @@ def eddington_speeds(spec,group,r,rng,G,eps,np):
     cdf=np.column_stack((np.zeros(len(rb)),cdf));cdf/=cdf[:,-1,None]
     bins=np.clip(np.searchsorted(rb,r)-1,0,len(rb)-1)
     out=np.empty(len(r))
-    for k in np.unique(bins):
-        ix=np.flatnonzero(bins==k);out[ix]=np.interp(rng.random(len(ix)),cdf[k],q)
+    for k, ix in _bin_groups(bins, len(grid), np):
+        out[ix]=np.interp(rng.random(len(ix)),cdf[k],q)
     return out*np.sqrt(2*np.interp(r,grid,psi))
 
 

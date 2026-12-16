@@ -15,5 +15,8 @@ status/
 .autonomous/
 graft/
 *.egg-info/
-extension/astro_collision_lab/_build.json
+/extension/astro_collision_lab/_build.json
 dist/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

@@ -3,15 +3,13 @@
 Only initial-condition previews upload CPU vertices. Live simulation continues
 through viewport.py's CUDA/GL path. No handler mutates the user's active context.
 """
-import threading
 import time
+import threading
 from types import SimpleNamespace
-
 import bpy
-
 from . import ui
-from .interaction import same_sources
 from .preset_specs import BodySpec as Recipe
+from .interaction import same_sources
 
 _PENDING={}
 _SIGNATURES={}
@@ -150,6 +148,7 @@ def _validate_group_membership(collection):
 
 def _sync_galaxy(root,scene):
     existing = _managed_components(root)
+    existing_colors = {kind: tuple(obj.color) for kind, obj in existing.items()}
     p=root.acl_body
     if root.get('acl_galaxy_type')!=p.galaxy_type:
         if p.galaxy_type=='ELLIPTICAL':p.disk_fraction=0.;p.bulge_fraction=.8
@@ -183,10 +182,14 @@ def _sync_galaxy(root,scene):
         b.mass=p.mass*fraction;b.particle_count=count;b.radius=radius;b.scale_length=a
         b.thickness=p.thickness;b.toomre_q=p.toomre_q;b.rotation_fraction=p.rotation_fraction if kind=='DISK' else 0.
         b.seed=p.seed;b.velocity=p.velocity;b.spin=p.spin
-        if created:obj.color=(.25,.6,1.,1.) if kind=='DISK' else ((1.,.65,.25,1.) if kind=='BULGE' else (.08,.12,.2,.12))
+        if created:
+            default=(.25,.6,1.,1.) if kind=='DISK' else ((1.,.65,.25,1.) if kind=='BULGE' else (.08,.12,.2,.12))
+            inherited = existing_colors.get('BULGE' if kind == 'DISK' else 'DISK', default) if kind != 'HALO' else default
+            obj.color=root.get('acl_component_color_'+kind, root.get('acl_component_color_'+kind.lower(), inherited))
         if created or obj.get('acl_guide_radius') != b.radius or obj.get('acl_guide_thickness') != b.thickness or obj.get('acl_guide_kind') != b.kind:
             _guide(obj)
-    for obj in existing.values():
+    for kind,obj in existing.items():
+        root['acl_component_color_'+kind] = list(obj.color)
         mesh=obj.data;bpy.data.objects.remove(obj,do_unlink=True)
         if mesh.users==0:bpy.data.meshes.remove(mesh)
 
@@ -234,12 +237,13 @@ def synchronize(scene):
             return
         _validate_group_membership(collection)
         # Update roots before capturing new children and their evaluated matrices.
-        for obj in tuple(collection.all_objects):
-            if obj.acl_body.is_galaxy and not obj.get('acl_component'):
-                key = _root_key(obj)
-                if _SIGNATURES.get(('root', obj.as_pointer())) != key:
-                    _sync_galaxy(obj, scene)
-                    _SIGNATURES[('root', obj.as_pointer())] = _root_key(obj)
+        roots = tuple(obj for obj in collection.all_objects
+                      if obj.acl_body.is_galaxy and not obj.get('acl_component'))
+        for obj in roots:
+            key = _root_key(obj)
+            if _SIGNATURES.get(('root', obj.as_pointer())) != key:
+                _sync_galaxy(obj, scene)
+                _SIGNATURES[('root', obj.as_pointer())] = _root_key(obj)
         for obj in tuple(collection.all_objects):
             p = obj.acl_body
             if p.native_primitive and p.enabled and not p.is_galaxy:
@@ -253,22 +257,28 @@ def synchronize(scene):
         _BUSY = was_busy
 
 
-def accept_snapshot(scene, config, bodies, objects, *, preserve_restart=False):
+def accept_snapshot(scene, config, bodies, objects, *, preserve_restart=False, defer_preview=False):
     """Retain local preview geometry; native transforms change draw matrices."""
     global _HANDLE, _PREVIEW_CACHE
-    from .preview_cache import PreviewCache
     from .runtime import _signature
+    from .preview_cache import PreviewCache
     if _PREVIEW_CACHE is None:
         _PREVIEW_CACHE = PreviewCache()
     pointer = scene.as_pointer()
     previous = _PREVIEWS.get(pointer, {})
     entries = {}
     for obj, body in zip(objects, bodies):
-        key, points = _PREVIEW_CACHE.sample(body, config)
         old = previous.get(obj.as_pointer())
-        batch = old['batch'] if old is not None and old['key'] == key else None
-        entries[obj.as_pointer()] = {'obj': obj, 'key': key, 'points': points, 'batch': batch,
-                                        'rotation': body.rotation, 'position': body.position}
+        key = _PREVIEW_CACHE.geometry_key(body, config)
+        reuse = old is not None and old['key'] == key
+        batch = old['batch'] if reuse else None
+        points = old['points'] if reuse else None
+        if points is None and not defer_preview:
+            _, points = _PREVIEW_CACHE.sample(body, config)
+        entries[obj.as_pointer()] = dict(obj=obj, key=key, points=points, batch=batch,
+                                        rotation=body.rotation, position=body.position)
+        if points is None:
+            entries[obj.as_pointer()]['sample'] = (body, config)
     _PREVIEWS[pointer] = entries
     _SIGNATURES[pointer] = _signature(config, bodies)
     _PENDING.pop(pointer, None)
@@ -284,7 +294,7 @@ def flush():
         return .03
     _BUSY = True
     try:
-        from .runtime import _signature, authored_scene, controller
+        from .runtime import authored_scene, _signature, controller
         for pointer, (scene, deadline) in list(_PENDING.items()):
             if time.monotonic() < deadline:
                 continue
@@ -305,18 +315,19 @@ def flush():
                 replaced = (owned and controller.simulation is not None
                             and not same_sources(controller.sources, objects))
                 if _SIGNATURES.get(pointer) == signature and not replaced:
-                    accept_snapshot(scene, config, bodies, objects, preserve_restart=True)
+                    accept_snapshot(scene, config, bodies, objects, preserve_restart=True,
+                                    defer_preview=owned and controller.simulation is not None)
                     if controller.scene == scene:
                         controller.sources = tuple(objects)
                     continue
                 if owned and (controller.signature != signature or replaced):
-                    controller.reset(preserve_intent=True)
+                    controller.reset(preserve_intent=True, preserve_frame=True)
                 accept_snapshot(scene, config, bodies, objects)
                 scene.acl_settings.authoring_status = 'Preview - Galaxy isolation not validated for this model' if config.mode == 'GALAXY' else 'Preview'
                 if owned and controller.intent != 'STOPPED':
                     _RESTARTS[pointer] = (scene, time.monotonic() + .35)
                     controller.message = 'Preview; waiting for edits to settle'
-            except Exception as exc:  # noqa: BLE001 - surface any invalid-settings error in authoring status
+            except Exception as exc:
                 try:
                     scene.acl_settings.authoring_status = 'Invalid settings: ' + str(exc)
                 except ReferenceError:
@@ -336,7 +347,7 @@ def flush():
                 continue
             try:
                 controller.begin(SimpleNamespace(scene=scene), play=controller.intent == 'PLAY')
-            except Exception as exc:  # noqa: BLE001 - surface any restart error to the controller UI
+            except Exception as exc:
                 controller.reset(preserve_intent=True)
                 controller.error = str(exc)
                 controller.message = 'Invalid settings: ' + str(exc)
@@ -365,15 +376,17 @@ def pause_restart(scene):
 def draw():
     from .runtime import controller
     scene = bpy.context.scene
-    if controller.scene == scene and controller.simulation is not None:
-        return
+    if controller.scene == scene:
+        from . import viewport
+        if controller.simulation is not None or viewport.has_presented_frame():
+            return
     entries = _PREVIEWS.get(scene.as_pointer())
     if entries is None:
         return
     import gpu
     import numpy as np
-    from gpu_extras.batch import batch_for_shader
     from mathutils import Matrix
+    from gpu_extras.batch import batch_for_shader
     shader = gpu.shader.from_builtin('UNIFORM_COLOR')
     old_blend = gpu.state.blend_get()
     old_depth = gpu.state.depth_test_get()
@@ -388,6 +401,9 @@ def draw():
             if obj.name not in scene.objects or not obj.visible_get():
                 continue
             if entry['batch'] is None:
+                if entry['points'] is None:
+                    _, entry['points'] = _PREVIEW_CACHE.sample(*entry['sample'])
+                    del entry['sample']
                 entry['batch'] = batch_for_shader(shader, 'POINTS', {'pos': np.ascontiguousarray(entry['points'], dtype=np.float32)})
             transform = Matrix(entry['rotation']).to_4x4()
             transform.translation = entry['position']

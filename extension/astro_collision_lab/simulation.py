@@ -9,8 +9,8 @@ EOS. Neither uses a moon guide or guarantees lunar formation. No performance is 
 """
 from __future__ import annotations
 
-import contextlib
 import math
+import contextlib
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
@@ -108,7 +108,7 @@ class SimulationConfig:
 def galaxy_tree_config(config: SimulationConfig):
     """Keep preflight and the actual solver on the same depth/storage contract."""
     from ._vendor.astro_warp.product.model import Precision
-    from ._vendor.astro_warp.product.tree import MAX_TREE_NODES, BarnesHutConfig, sparse_node_capacity
+    from ._vendor.astro_warp.product.tree import BarnesHutConfig, MAX_TREE_NODES, sparse_node_capacity
 
     nodes = sparse_node_capacity(config.particle_count, config.tree_max_depth)
     if config.tree_storage == 'STRIDED' and nodes > MAX_TREE_NODES:
@@ -210,10 +210,7 @@ def validate_scene(config: SimulationConfig, bodies: Sequence[BodySpec]) -> tupl
 
 def _normalized_material(spec: BodySpec, index: int, config: SimulationConfig):
     from ._vendor.astro_warp.product.materials import (
-        MaterialDescriptor,
-        SolidEos,
-        SolidEosSpec,
-        StrengthModel,
+        MaterialDescriptor, SolidEosSpec, SolidEos, StrengthModel,
     )
     key = spec.material.upper().replace("SYNTHETIC-", "").replace("_", "-")
     if key not in ("ROCK", "IRON", "FLUID", "TILLOTSON", "VAPORIZING-ROCK", "SYNTHETIC-TILLOTSON"):
@@ -246,7 +243,6 @@ def _sample_galaxy(specs: tuple[BodySpec, ...], config: SimulationConfig, np: An
 def prepare_scene(bodies: Sequence[BodySpec], config: SimulationConfig) -> PreparedScene:
     """Pure initialization work. Exactly the authored count is simulated; no idle mirrors."""
     import numpy as np
-
     from ._vendor.astro_warp.product.sampling import BodySet
     specs = validate_scene(config, bodies)
     n = config.particle_count
@@ -259,14 +255,10 @@ def prepare_scene(bodies: Sequence[BodySpec], config: SimulationConfig) -> Prepa
             radii=np.concatenate([r[3] for r in rows]), stable_ids=stable, active=active)
         return PreparedScene(body_set, specs, metadata={"active_count": n, "idle_count": 0,
             "initial_support": "Plummer DF / axisymmetric disk and Jeans candidate; isolated qualification required"})
-    from ._vendor.astro_warp.product.giant_impact_runtime import GiantImpactBodies
     from ._vendor.astro_warp.product.materials import MaterialRegistry
     from ._vendor.astro_warp.product.planetary_sampling import ShellSpec, sample_layered_body
-    from ._vendor.astro_warp.product.spacesim_impact_runtime import (
-        SpaceSimImpactBodies,
-        assign_fault_cells,
-        fault_cell_count,
-    )
+    from ._vendor.astro_warp.product.giant_impact_runtime import GiantImpactBodies
+    from ._vendor.astro_warp.product.spacesim_impact_runtime import SpaceSimImpactBodies, assign_fault_cells, fault_cell_count
     materials = MaterialRegistry(tuple(_normalized_material(s, i, config) for i, s in enumerate(specs)))
     rows = []
     shells = []
@@ -320,6 +312,7 @@ class AstroCollisionSimulation:
         self._radius_writer = None
         self._health_guard = None
         self._step_failure: str | None = None
+        self._queued_at: float | None = None
 
     def initialize(self, bodies: Sequence[BodySpec]):
         try:
@@ -334,19 +327,19 @@ class AstroCollisionSimulation:
             self.close()
         started = time.perf_counter()
         prepared = prepare_scene(bodies, self.config)
-        from ._vendor.astro_warp.product.model import Precision
         from ._vendor.astro_warp.product.runtime_foundation import DeviceContext
+        from ._vendor.astro_warp.product.model import Precision
         context = DeviceContext()
         self.device_context = context
         mode = self.config.mode.upper()
         cfg = self.config
         if mode == "GALAXY":
-            from ._vendor.astro_warp.product.tree import BarnesHutRuntime
             if cfg.tree_storage == 'COMPACT':
                 from .compact_tree import CompactBarnesHutRuntime
                 runtime_class = CompactBarnesHutRuntime
             else:
-                runtime_class = BarnesHutRuntime
+                from .galaxy_tree import GalaxyTreeRuntime
+                runtime_class = GalaxyTreeRuntime
             runtime = runtime_class(context, galaxy_tree_config(cfg))
             self.runtime = runtime
             runtime.load_bodies(prepared.bodies)
@@ -359,8 +352,8 @@ class AstroCollisionSimulation:
             self.runtime = runtime
             runtime.load_layout(prepared.impact_layout)
         else:
-            from ._vendor.astro_warp.product.planetary_sph_runtime import PlanetarySphRuntime
             from ._vendor.astro_warp.product.sph_runtime import SphProductConfig
+            from ._vendor.astro_warp.product.planetary_sph_runtime import PlanetarySphRuntime
             runtime = PlanetarySphRuntime(context, SphProductConfig(count=cfg.particle_count,
                 gravitational_constant=cfg.gravitational_constant, seconds_per_frame=cfg.dt,
                 substeps=cfg.substeps, softening=cfg.softening, theta=cfg.theta,
@@ -422,10 +415,47 @@ class AstroCollisionSimulation:
         self._raise_if_step_failed()
         if dt is not None and not math.isclose(dt, self.config.dt, rel_tol=1e-9, abs_tol=1e-12):
             raise ValueError("dt changed: reinitialize instead of replaying a stale captured graph")
-        started = time.perf_counter()
+        self.finish_viewport_step()
+        return self._validated_step(self.runtime.step, time.perf_counter())
+
+    @property
+    def supports_queued_step(self):
+        return self.config.mode.upper() == "GALAXY" and self.config.substeps == 1
+
+    def queue_viewport_step(self):
+        """Keep just one KDK substep in flight while Blender prepares the redraw."""
+        self._raise_if_step_failed()
+        if self.runtime is None or not self.supports_queued_step or self._queued_at is not None:
+            raise RuntimeError("cannot queue a viewport step in the current state")
+        self._queued_at = time.perf_counter()
+        try:
+            self.runtime.begin_frame()
+            self.runtime.enqueue_frame_substep()
+        except BaseException as error:
+            self._invalidate_step(error)
+            raise
+
+    def finish_viewport_step(self):
+        self._raise_if_step_failed()
+        if self._queued_at is not None:
+            started = self._queued_at
+
+            def finish():
+                self.runtime.finish_frame_substep(started)
+                self.runtime.finish_frame()
+                self.runtime.last_step_ms = (time.perf_counter() - started) * 1000
+
+            self._validated_step(finish, started)
+            self._queued_at = None
+
+    def _invalidate_step(self, error):
+        self._step_failure = f"{type(error).__name__}: {error}"
+        self._channels = {}
+
+    def _validated_step(self, advance, started):
         frame = self._frames + 1
         try:
-            self.runtime.step()
+            advance()
             if self.config.mode.upper() == "IMPACT":
                 self._check_impact_health()
             physical_time = (
@@ -441,14 +471,14 @@ class AstroCollisionSimulation:
         except BaseException as error:
             # Vendor channels may already have changed in place. Neither a new
             # display request nor another step may expose that failed state.
-            self._step_failure = f"{type(error).__name__}: {error}"
-            self._channels = {}
+            self._invalidate_step(error)
             raise
         self._frames = frame
         self.physical_time = physical_time
         self.stats.update(
             {
                 "last_step_ms": (time.perf_counter() - started) * 1000,
+                "step_timing": "queue_to_validation" if self._queued_at is not None else "synchronous",
                 "solver_reported_ms": solver_ms,
                 "frame": frame,
                 "physical_time": self.physical_time,
@@ -494,7 +524,7 @@ class AstroCollisionSimulation:
     def display_channels(self) -> Mapping[str, Any]:
         if self.runtime is None:
             raise RuntimeError("initialize the simulation before requesting device channels")
-        self._raise_if_step_failed()
+        self.finish_viewport_step()
         return self._channels
 
     def authoring_metadata(self) -> Mapping[str, Any]:
@@ -506,8 +536,13 @@ class AstroCollisionSimulation:
     def close(self):
         try:
             if self.runtime is not None:
-                self.runtime.close()
+                try:
+                    if self._queued_at is not None:
+                        self.device_context.wp.synchronize_device(self.device_context.device)
+                finally:
+                    self.runtime.close()
         finally:
+            self._queued_at = None
             if self.device_context is not None:
                 self.device_context.close()
             self.runtime = None

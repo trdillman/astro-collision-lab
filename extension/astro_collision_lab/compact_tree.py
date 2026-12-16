@@ -1,8 +1,9 @@
 """Reachable, compact Barnes-Hut storage, with occupancy-driven device allocation.
 
-GPL-3.0-or-later. Moment and depth-first walk kernels below are derived from
+SPDX-License-Identifier: GPL-3.0-or-later
+Moment and depth-first walk kernels below are derived from
 astro_warp/product/tree.py, vendor commit e5ebdc970a3633bc61cfe8909e28923f97ca2cfc.
-The original vendor module is unmodified. Force, softening, opening criterion and
+Force, softening, opening criterion and
 integration remain its implementation. This adapter deliberately submits eagerly:
 one scalar occupancy read precedes any pool growth, so no captured graph retains
 an obsolete device pointer and a frame is never integrated twice to retry a build.
@@ -13,13 +14,12 @@ import math
 from dataclasses import replace
 from types import SimpleNamespace
 
-from ._vendor.astro_warp.product.nbody import Precision, _dtypes, _registrars
 from ._vendor.astro_warp.product.tree import (
-    MAX_TREE_NODES,
-    BarnesHutConfig,
-    BarnesHutRuntime,
-    _quad_dtype,
+    BarnesHutConfig, BarnesHutRuntime, MAX_TREE_NODES, _quad_dtype,
 )
+from ._vendor.astro_warp.product.nbody import Precision, _dtypes, _registrars
+from .galaxy_layout import make_fill_nodes, record_walk
+from .galaxy_tree import configure_galaxy_walk, record_radix_sort
 
 
 def compact_tree_config(config: BarnesHutConfig) -> BarnesHutConfig:
@@ -61,26 +61,52 @@ class CompactBarnesHutRuntime(BarnesHutRuntime):
 
     def __init__(self, device_context, config: BarnesHutConfig):
         super().__init__(device_context, compact_tree_config(config))
-        self._sort_scratch = None
-        self._stable_order = None
         self._compact_kernels = None
         self._compact_actual = 0
         self._compact_growths = 0
+        self._compact_radix = False
+
+    def rebuild_tree(self):
+        configure_galaxy_walk(self)
+        # The classification buffer is idle during sorting. Warp requires two
+        # int64 keys and two int32 indices per padded slot (six int32 words).
+        self._compact_radix = (self.config.count * self.config.max_depth >= 6 * self._sort_size
+                               and self._stable_ids_increasing)
+        super().rebuild_tree()
+
+    def _record_bounds_sort(self):
+        if not self._compact_radix:
+            return super()._record_bounds_sort()
+        self._ensure_compact_scratch()
+        wp = self._require_wp()
+        device = self.device_context.device
+        address = self._arrays["compact_flags"].ptr
+        length = 2 * self._sort_size
+        keys = wp.array(ptr=address, shape=(length,), dtype=wp.int64, device=device)
+        indices = wp.array(ptr=address + 8 * length, shape=(length,), dtype=wp.int32, device=device)
+        record_radix_sort(self, keys, indices)
+
+    def diagnostics(self):
+        report = super().diagnostics()
+        return replace(report, sort_algorithm="stable_morton_radix") if self._compact_radix else report
 
     def _submit(self, name, record):
         record()
 
     def _require_compact(self):
         if self._compact_kernels is None:
-            self._compact_kernels = _compact_kernels(self._require_wp(), self.config.precision)
+            wp = self._require_wp()
+            use_cutoff = self.config.precision.value == 'float32' and wp.get_device(self.device_context.device).is_cuda
+            self._compact_kernels = _compact_kernels(wp, self.config.precision, use_cutoff)
         return self._compact_kernels
 
     def storage_status(self):
         scalar_bytes = 8 if self.config.precision == Precision.FLOAT64 else 4
-        return {'storage': 'COMPACT', 'actual_nodes': self._compact_actual,
-                    'allocated_nodes': self._total_nodes, 'allocation_growths': self._compact_growths,
-                    'node_storage_bytes': self._total_nodes * (40 + 21 * scalar_bytes),
-                    'submission': 'eager', 'occupancy_readback_bytes': 4}
+        return dict(storage='COMPACT', actual_nodes=self._compact_actual,
+                    allocated_nodes=self._total_nodes, allocation_growths=self._compact_growths,
+                    node_storage_bytes=self._total_nodes * (40 + 21 * scalar_bytes +
+                        (4 if 'walk_storage' in self._arrays else 0)),
+                    submission='eager', occupancy_readback_bytes=4)
 
     def _grow_node_pool(self, required):
         target = grown_node_capacity(self._total_nodes, required)
@@ -91,23 +117,40 @@ class CompactBarnesHutRuntime(BarnesHutRuntime):
         wp = self._require_wp()
         arrays = self._arrays
         names = [name for name in arrays if name.startswith('node_') and name != 'node_cursor']
-        names += ['walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal']
+        fields = ('walk_links', 'walk_cells', 'walk_mass_diagonal', 'walk_off_diagonal')
+        device = self.device_context.device
+        packed = self.config.precision == Precision.FLOAT32 and wp.get_device(device).is_cuda
         scalar_bytes = 8 if self.config.precision == Precision.FLOAT64 else 4
-        bytes_per_node = 40 + 21 * scalar_bytes
+        # Group four aligned fields per cell. The final vec3 has one padding word.
+        separate_bytes = 40 + 21 * scalar_bytes
+        bytes_per_node = separate_bytes + (4 if packed else 0)
         try:
             self._preflight_device_bytes(target * bytes_per_node)
         except MemoryError:
-            if target == required:
-                raise
-            # Spare growth capacity is optional. Preserve the same reserve and
-            # overlap accounting while admitting the exact live topology.
+            # Drop spare capacity first, then the optional alignment padding.
             target = required
-            self._preflight_device_bytes(target * bytes_per_node)
+            if packed:
+                try:
+                    self._preflight_device_bytes(target * bytes_per_node)
+                except MemoryError:
+                    packed = False
+            if not packed:
+                self._preflight_device_bytes(target * separate_bytes)
+        if not packed:
+            names.extend(fields)
         # Allocate transactionally. A failed allocation leaves every existing pointer
         # intact; no particle state is reallocated or copied during topology growth.
         replacements = {name: wp.zeros(target, dtype=arrays[name].dtype,
                                       device=self.device_context.device) for name in names}
+        if packed:
+            storage = wp.zeros((target, 4), dtype=wp.vec4, device=device)
+            replacements['walk_storage'] = storage
+            for index, name in enumerate(fields):
+                replacements[name] = wp.array(ptr=storage.ptr + index * 16, dtype=arrays[name].dtype,
+                                              shape=(target,), strides=(64,), device=device)
         arrays.update(replacements)
+        if not packed:
+            arrays.pop('walk_storage', None)
         self._total_nodes = target
         self._compact_growths += 1
         self._graphs.clear()
@@ -122,6 +165,16 @@ class CompactBarnesHutRuntime(BarnesHutRuntime):
                 raise MemoryError(f'compact tree allocation needs {additional} additional GPU bytes '
                                   f'plus {reserve} reserve; only {free} are free')
 
+    def _ensure_compact_scratch(self):
+        if 'compact_flags' not in self._arrays:
+            wp = self._require_wp()
+            device = self.device_context.device
+            slots = self.config.count * self.config.max_depth
+            self._preflight_device_bytes(4 * slots + 4)
+            flags = wp.zeros(slots, dtype=wp.int32, device=device)
+            total = wp.zeros(1, dtype=wp.int32, device=device)
+            self._arrays.update(compact_flags=flags, compact_total=total)
+
     def _record_topology_clear_build(self):
         wp = self._require_wp()
         kernels = self._require_kernels()
@@ -130,10 +183,7 @@ class CompactBarnesHutRuntime(BarnesHutRuntime):
         config = self.config
         device = self.device_context.device
         slots = config.count * config.max_depth
-        if 'compact_flags' not in arrays:
-            self._preflight_device_bytes(4 * slots + 4)
-            arrays['compact_flags'] = wp.zeros(slots, dtype=wp.int32, device=device)
-            arrays['compact_total'] = wp.zeros(1, dtype=wp.int32, device=device)
+        self._ensure_compact_scratch()
         # slot_nodes row zero is the root. Subsequent rows are a level-major
         # inclusive prefix scan; each reachable prefix head receives a dense ID.
         mapped = wp.array(ptr=arrays['slot_nodes'].ptr + 4 * config.count,
@@ -159,6 +209,9 @@ class CompactBarnesHutRuntime(BarnesHutRuntime):
                           arrays['compact_flags'], arrays['slot_nodes'], arrays['node_prefix'],
                           arrays['node_levels'], arrays['node_start'], arrays['node_end'],
                           arrays['node_count'], arrays['node_cursor'], required], device=device)
+        wp.launch(compact.prune_mapping, dim=slots,
+                  inputs=[config.count, arrays['slot_nodes'], arrays['node_levels'],
+                          arrays['node_end']], device=device)
 
     def _record_node_moments(self):
         wp = self._require_wp()
@@ -192,213 +245,16 @@ class CompactBarnesHutRuntime(BarnesHutRuntime):
                   device=self.device_context.device)
 
 
-    def _record_walk(self, output: str = "accelerations") -> None:
-        """ADR 0132: lay the tree out depth-first, then walk it with no stack."""
-
-        wp = self._require_wp()
-        kernels = self._require_kernels()
-        compact = self._require_compact()
-        device = self.device_context.device
-        count = self.config.count
-        arrays = self._arrays
-        wp.launch(
-            compact.prepare_walk_slots,
-            dim=count,
-            inputs=[
-                arrays["positions"],
-                self._tree_masses,
-                arrays["active"],
-                arrays["sorted_keys"],
-                arrays["sorted_indices"],
-                count,
-                self.config.max_depth,
-                arrays["bounds"],
-                arrays["node_count"],
-                self.config.leaf_capacity,
-                self._total_nodes,
-                arrays["walk_bodies"],
-                arrays["walk_first_level"],
-                arrays["walk_node_counts"],
-                arrays["slot_nodes"],
-            ],
-            device=device,
-        )
-        wp.launch(
-            kernels.total_walk_chunks,
-            dim=self._walk_chunks,
-            inputs=[
-                arrays["walk_node_counts"],
-                count,
-                self._walk_chunk,
-                arrays["walk_chunk_totals"],
-            ],
-            device=device,
-        )
-        wp.launch(
-            kernels.offset_walk_slots,
-            dim=self._walk_chunks,
-            inputs=[
-                arrays["walk_node_counts"],
-                count,
-                self._walk_chunk,
-                arrays["walk_chunk_totals"],
-                arrays["walk_offsets"],
-            ],
-            device=device,
-        )
-        wp.launch(
-            compact.fill_walk_nodes,
-            dim=count,
-            inputs=[
-                count,
-                self.config.max_depth,
-                self._total_nodes,
-                self._total_nodes,
-                arrays["walk_first_level"],
-                arrays["walk_offsets"],
-                arrays["node_mass"],
-                arrays["node_moment_x"],
-                arrays["node_moment_y"],
-                arrays["node_moment_z"],
-                arrays["node_qxx"],
-                arrays["node_qxy"],
-                arrays["node_qxz"],
-                arrays["node_qyy"],
-                arrays["node_qyz"],
-                arrays["node_qzz"],
-                arrays["node_count"],
-                arrays["node_end"],
-                arrays["sorted_keys"],
-                arrays["bounds"],
-                self.config.theta,
-                arrays["walk_links"],
-                arrays["walk_cells"],
-                arrays["walk_mass_diagonal"],
-                arrays["walk_off_diagonal"],
-                arrays["diag"],
-                arrays["slot_nodes"],
-            ],
-            device=device,
-        )
-        wp.launch(
-            compact.acceleration_walk,
-            dim=count,
-            inputs=[
-                arrays["sorted_indices"],
-                count,
-                self.config.gravitational_constant,
-                self.config.softening,
-                self.config.theta,
-                self.config.max_depth,
-                self.config.leaf_capacity,
-                self._total_nodes,
-                int(self.config.quadrupoles),
-                arrays["walk_bodies"],
-                arrays["walk_offsets"],
-                arrays["walk_links"],
-                arrays["walk_cells"],
-                arrays["walk_mass_diagonal"],
-                arrays["walk_off_diagonal"],
-                arrays[output],
-                arrays["diag"],
-            ],
-            device=device,
-        )
-
-    def load_bodies(self, bodies, **kwargs):
-        self._stable_order = None
-        return super().load_bodies(bodies, **kwargs)
-
-    def restore_snapshot(self, snapshot):
-        self._stable_order = None
-        return super().restore_snapshot(snapshot)
-
-    def _sort_arrays(self):
-        wp = self._require_wp()
-        device = self.device_context.device
-        count = self.config.count
-        if self._sort_scratch is None or self._sort_scratch[0].shape[0] < 2 * count:
-            self._sort_scratch = (wp.zeros(2 * count, dtype=wp.int64, device=device),
-                                  wp.zeros(2 * count, dtype=wp.int32, device=device),
-                                  wp.zeros(count, dtype=wp.int32, device=device))
-            self._stable_order = None
-        return self._sort_scratch
-
-    def _record_bounds_sort(self) -> None:
-        """The vendor Morton order (key, then stable id) from one stable radix sort.
-
-        Stable ids change only in ``load_bodies`` and ``restore_snapshot``, so their order
-        is sorted once there; each rebuild then radix-sorts the Morton keys of bodies laid
-        out in stable-id order. A stable sort keeps that order within equal keys, which is
-        exactly the vendor bitonic network's tie-break, in O(N) instead of O(N log^2 N).
-        """
-        wp = self._require_wp()
-        kernels = self._require_kernels()
-        compact = self._require_compact()
-        device = self.device_context.device
-        count = self.config.count
-        arrays = self._arrays
-        wp.launch(kernels.clear_bounds, dim=6, inputs=[arrays["bounds"]], device=device)
-        wp.launch(kernels.reduce_bounds, dim=count,
-                  inputs=[arrays["positions"], arrays["active"], count, arrays["bounds"]],
-                  device=device)
-        wp.launch(kernels.finalize_bounds, dim=1, inputs=[arrays["bounds"]], device=device)
-        wp.launch(kernels.compute_morton, dim=self._sort_size,
-                  inputs=[arrays["positions"], arrays["active"], count, self._sort_size,
-                          self.config.max_depth, arrays["bounds"], arrays["body_keys"],
-                          arrays["sorted_keys"], arrays["sorted_indices"]],
-                  device=device)
-        if count < 2:
-            return
-        keys, values, order = self._sort_arrays()
-        if self._stable_order is None:
-            wp.launch(compact.stable_id_keys, dim=count,
-                      inputs=[arrays["stable_ids"], count, keys, values], device=device)
-            wp.utils.radix_sort_pairs(keys, values, count)
-            wp.copy(order, values, count=count)
-            self._stable_order = order
-        # Morton keys use 3 bits per level; inactive bodies sort after every real key.
-        key_bits = 3 * self.config.max_depth
-        wp.launch(compact.gather_sort_pairs, dim=count,
-                  inputs=[arrays["body_keys"], order, count, wp.int64(1 << key_bits), keys, values],
-                  device=device)
-        wp.utils.radix_sort_pairs(keys, values, count, 0, key_bits + 1)
-        wp.launch(compact.scatter_sorted_pairs, dim=count,
-                  inputs=[keys, values, count, wp.int64(1 << key_bits),
-                          arrays["sorted_keys"], arrays["sorted_indices"]],
-                  device=device)
+    def _record_walk(self, output="accelerations"):
+        layout = self._require_compact()
+        record_walk(self, layout.prepare_walk_slots, layout.fill_walk_nodes, self._arrays["slot_nodes"], output)
 
 
-# Minimum of `value` over the CUDA lanes converged at the call (one warp at most).
-# On CPU a thread is its own group. sm_80+ has a single-instruction reduction.
-_CONVERGED_MIN = """
-#if defined(__CUDA_ARCH__)
-    unsigned mask = __activemask();
-#if __CUDA_ARCH__ >= 800
-    return __reduce_min_sync(mask, value);
-#else
-    int result = value;
-    unsigned rest = mask;
-    while (rest) {
-        int lane = __ffs(rest) - 1;
-        int other = __shfl_sync(mask, value, lane);
-        result = other < result ? other : result;
-        rest &= rest - 1;
-    }
-    return result;
-#endif
-#else
-    return value;
-#endif
-"""
-
-
-def _compact_kernels(wp, precision):
+def _compact_kernels(wp, precision, use_cutoff=False):
     scalar, vector, _ = _dtypes(wp, precision)
     quad = _quad_dtype(wp, precision)
     warp_kernel, warp_func = _registrars(wp, scalar, vector, quad=quad)
     zero = scalar(0.0)
-    half_one = scalar(0.5)
     sentinel = wp.int64(9223372036854775807)
 
     @warp_func
@@ -431,10 +287,17 @@ def _compact_kernels(wp, precision):
             if head != 0:
                 parent_shift = shift + 3
                 parent_prefix = key >> wp.int64(parent_shift)
-                start = lower_prefix(keys, count, parent_prefix, parent_shift)
-                end = lower_prefix(keys, count, parent_prefix + wp.int64(1), parent_shift)
-                # Sentinel >> shift remains above every valid prefix, including root.
-                if end - start > leaf_capacity:
+                # Find the start of this parent, clipped to the preceding K
+                # slots. A run longer than K includes start+K even if clipped.
+                low = wp.max(0, slot - leaf_capacity)
+                high = slot
+                while low < high:
+                    middle = (low + high) // 2
+                    if (keys[middle] >> wp.int64(parent_shift)) < parent_prefix:
+                        low = middle + 1
+                    else:
+                        high = middle
+                if leaf_capacity < count - low and (keys[low + leaf_capacity] >> wp.int64(parent_shift)) == parent_prefix:
                     value = 1
         flags[index] = value
 
@@ -457,13 +320,6 @@ def _compact_kernels(wp, precision):
         slot = index % count
         shift = 3 * (depth - level)
         prefix = keys[slot] >> wp.int64(shift)
-        # Inclusive scan repeats the preceding ID through pruned prefixes. Mark
-        # those ranges explicitly absent before the force layout can consult them.
-        head = lower_prefix(keys, count, prefix, shift)
-        if keys[slot] == sentinel:
-            mapping[count + index] = -1
-        elif flags[(level - 1) * count + head] == 0:
-            mapping[count + index] = -1
         if flags[index] != 0:
             end = lower_prefix(keys, count, prefix + wp.int64(1), shift)
             node = mapping[count + index]
@@ -472,6 +328,17 @@ def _compact_kernels(wp, precision):
             starts[node] = slot
             ends[node] = end - 1
             counts[node] = end - slot
+
+    @warp_kernel
+    def prune_mapping(count: int, mapping: wp.array(dtype=wp.int32),
+                      levels: wp.array(dtype=wp.int32), ends: wp.array(dtype=wp.int32)):
+        index = wp.tid()
+        node = mapping[count + index]
+        # Scanning repeats the last head's ID. A slot at or after that
+        # head belongs to it exactly when the level matches and the run
+        # hasn't ended. build has published every reachable range by now.
+        if levels[node] != index // count + 1 or ends[node] < index % count:
+            mapping[count + index] = -1
 
     @warp_kernel
     def collect_diag(counts: wp.array(dtype=wp.int32), levels: wp.array(dtype=wp.int32),
@@ -764,255 +631,7 @@ def _compact_kernels(wp, precision):
         walk_first_level[slot] = first
         walk_node_counts[slot] = emitted
 
-    @warp_kernel
-    def fill_walk_nodes(
-        count: int,
-        max_depth: int,
-        node_capacity: int,
-        walk_capacity: int,
-        walk_first_level: wp.array(dtype=wp.int32),
-        walk_offsets: wp.array(dtype=wp.int32),
-        node_mass: wp.array(dtype=scalar),
-        moment_x: wp.array(dtype=scalar),
-        moment_y: wp.array(dtype=scalar),
-        moment_z: wp.array(dtype=scalar),
-        qxx: wp.array(dtype=scalar),
-        qxy: wp.array(dtype=scalar),
-        qxz: wp.array(dtype=scalar),
-        qyy: wp.array(dtype=scalar),
-        qyz: wp.array(dtype=scalar),
-        qzz: wp.array(dtype=scalar),
-        node_count: wp.array(dtype=wp.int32),
-        node_end: wp.array(dtype=wp.int32),
-        sorted_keys: wp.array(dtype=wp.int64),
-        bounds: wp.array(dtype=scalar),
-        theta: scalar,
-        walk_links: wp.array(dtype=wp.vec4i),
-        walk_cells: wp.array(dtype=quad),
-        walk_mass_diagonal: wp.array(dtype=quad),
-        walk_off_diagonal: wp.array(dtype=vector),
-        diag: wp.array(dtype=wp.int64),
-        slot_nodes: wp.array(dtype=wp.int32),
-    ):
-        # One writer per entry: slot s writes exactly the nodes it starts.
-        slot = wp.tid()
-        if slot >= count:
-            return
-        first = walk_first_level[slot]
-        base = walk_offsets[slot]
-        # ADR 0228: the slot's run of reachable levels; it may stop above max_depth.
-        last = first + (walk_offsets[slot + 1] - base) - 1
-        # ADR 0226: the nodes a slot starts are the ancestors of its own body, so one descent
-        # along the slot's key gives every one of their geometric centres in O(depth), where
-        # rebuilding each from its prefix cost O(level) per node. The same halvings and
-        # signed steps run in the same order, so each centre is the same number to the bit.
-        key = sorted_keys[slot]
-        center = vector(
-            (bounds[0] + bounds[3]) * half_one,
-            (bounds[1] + bounds[4]) * half_one,
-            (bounds[2] + bounds[5]) * half_one,
-        )
-        half = (bounds[3] - bounds[0]) * half_one
-        for level in range(0, max_depth + 1):
-            if level > last:
-                break
-            if level > 0:
-                shift = wp.int64(3 * (max_depth - level))
-                child_code = wp.int32((key >> shift) & wp.int64(7))
-                half *= half_one
-                if (child_code & 1) != 0:
-                    center[0] += half
-                else:
-                    center[0] -= half
-                if (child_code & 2) != 0:
-                    center[1] += half
-                else:
-                    center[1] -= half
-                if (child_code & 4) != 0:
-                    center[2] += half
-                else:
-                    center[2] -= half
-            if level < first:
-                continue
-            entry = base + level - first
-            if entry >= walk_capacity:
-                wp.atomic_max(diag, 3, wp.int64(1))
-            else:
-                node = wp.int32(0)
-                if level > 0:
-                    node = slot_nodes[level * count + slot]
-                if node < 0 or node >= node_capacity:
-                    # A node the topology could not allocate; `build_sparse_topology` has
-                    # already raised diag[7]. A walk that reaches it fails closed.
-                    walk_links[entry] = wp.vec4i(slot, slot, entry + 1, -1)
-                else:
-                    end = node_end[node]
-                    mass = node_mass[node]
-                    walk_links[entry] = wp.vec4i(
-                        slot,
-                        end,
-                        walk_offsets[end + 1],
-                        node_count[node] | (level << 24),
-                    )
-                    com = vector(
-                        moment_x[node] / mass,
-                        moment_y[node] / mass,
-                        moment_z[node] / mass,
-                    )
-                    # ADR 0147: a cell reaches as far as its edge plus theta times the offset
-                    # of its mass from its centre (Barnes 1994), so a body just outside a cell
-                    # whose mass sits on the far side still opens it.
-                    reach = (half + half) + theta * wp.length(com - center)
-                    walk_cells[entry] = quad(com[0], com[1], com[2], reach)
-                    walk_mass_diagonal[entry] = quad(mass, qxx[node], qyy[node], qzz[node])
-                    walk_off_diagonal[entry] = vector(qxy[node], qxz[node], qyz[node])
-
-    @wp.func_native(_CONVERGED_MIN)
-    def converged_min(value: int) -> int:
-        ...
-
-    @warp_kernel
-    def acceleration_walk(
-        sorted_indices: wp.array(dtype=wp.int32),
-        count: int,
-        gravitational_constant: scalar,
-        softening: scalar,
-        theta: scalar,
-        max_depth: int,
-        leaf_capacity: int,
-        walk_capacity: int,
-        use_quadrupoles: int,
-        walk_bodies: wp.array(dtype=quad),
-        walk_offsets: wp.array(dtype=wp.int32),
-        walk_links: wp.array(dtype=wp.vec4i),
-        walk_cells: wp.array(dtype=quad),
-        walk_mass_diagonal: wp.array(dtype=quad),
-        walk_off_diagonal: wp.array(dtype=vector),
-        accelerations: wp.array(dtype=vector),
-        diag: wp.array(dtype=wp.int64),
-    ):
-        # The vendor stackless walk (tree_acceleration_walk) with the same decisions and
-        # the same arithmetic in the same order for every body. What changes is how lanes
-        # share the list: each lane keeps its own next entry (`mine`), and the lanes that
-        # are converged step together to the smallest of them, so every load is one
-        # broadcast per warp instead of one scattered sector per lane. A lane only acts on
-        # an entry equal to its own next entry; at any other it waits. Any grouping of
-        # lanes is correct (a group's minimum never passes a member's next entry), so
-        # convergence affects speed only. On CPU each thread is its own group.
-        slot = wp.tid()
-        if slot >= count:
-            return
-        i = sorted_indices[slot]
-        if i < 0:
-            return
-        total = wp.min(walk_offsets[count], walk_capacity)
-        body = walk_bodies[slot]
-        p = vector(body[0], body[1], body[2])
-        a = vector()
-        interactions = wp.int32(0)
-        overflow = wp.int32(0)
-        mine = wp.int32(0)
-        entry = wp.int32(0)
-        while mine < total:
-            if entry == mine:
-                link = walk_links[entry]
-                cell = walk_cells[entry]
-                moments = walk_mass_diagonal[entry]
-                oq = walk_off_diagonal[entry]
-                start = link[0]
-                end = link[1]
-                skip = link[2]
-                packed = link[3]
-                count_node = packed & 16777215
-                level = packed >> 24
-                if packed < 0:
-                    overflow = 1
-                    mine = total
-                elif count_node == 0:
-                    mine = skip
-                elif level == max_depth or count_node <= leaf_capacity:
-                    cursor = start
-                    while cursor <= end:
-                        if cursor != slot:
-                            source = walk_bodies[cursor]
-                            delta = vector(source[0], source[1], source[2]) - p
-                            dist2 = wp.dot(delta, delta) + softening * softening
-                            inv = scalar(1.0) / wp.sqrt(dist2)
-                            a += delta * (gravitational_constant * source[3] * inv * inv * inv)
-                            interactions += 1
-                        cursor += 1
-                    mine = skip
-                else:
-                    r = vector(cell[0], cell[1], cell[2]) - p
-                    d2 = wp.dot(r, r) + softening * softening
-                    distance = wp.sqrt(d2)
-                    contains_target = slot >= start and slot <= end
-                    reach = cell[3]
-                    if (not contains_target) and reach / distance < theta:
-                        mass = moments[0]
-                        inv = scalar(1.0) / distance
-                        a += r * (gravitational_constant * mass * inv * inv * inv)
-                        if use_quadrupoles != 0:
-                            qx = moments[1] * r[0] + oq[0] * r[1] + oq[1] * r[2]
-                            qy = oq[0] * r[0] + moments[2] * r[1] + oq[2] * r[2]
-                            qz = oq[1] * r[0] + oq[2] * r[1] + moments[3] * r[2]
-                            r_q_r = r[0] * qx + r[1] * qy + r[2] * qz
-                            inv2 = inv * inv
-                            inv5 = inv2 * inv2 * inv
-                            inv7 = inv5 * inv2
-                            a += vector(qx, qy, qz) * (-gravitational_constant * inv5)
-                            a += r * (gravitational_constant * scalar(2.5) * r_q_r * inv7)
-                        interactions += 1
-                        mine = skip
-                    else:
-                        mine = entry + 1
-            entry = converged_min(mine)
-
-        if overflow != 0:
-            accelerations[i] = vector()
-            wp.atomic_max(diag, 3, wp.int64(1))
-        else:
-            accelerations[i] = a
-        wp.atomic_add(diag, 4, wp.int64(interactions))
-
-    @warp_kernel
-    def stable_id_keys(stable_ids: wp.array(dtype=wp.int64), count: int,
-                       keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32)):
-        i = wp.tid()
-        if i < count:
-            keys[i] = stable_ids[i]
-            values[i] = i
-
-    @warp_kernel
-    def gather_sort_pairs(body_keys: wp.array(dtype=wp.int64), order: wp.array(dtype=wp.int32),
-                          count: int, inactive_key: wp.int64, keys: wp.array(dtype=wp.int64),
-                          values: wp.array(dtype=wp.int32)):
-        j = wp.tid()
-        if j >= count:
-            return
-        i = order[j]
-        keys[j] = wp.min(body_keys[i], inactive_key)
-        values[j] = i
-
-    @warp_kernel
-    def scatter_sorted_pairs(keys: wp.array(dtype=wp.int64), values: wp.array(dtype=wp.int32),
-                             count: int, inactive_key: wp.int64,
-                             sorted_keys: wp.array(dtype=wp.int64),
-                             sorted_indices: wp.array(dtype=wp.int32)):
-        j = wp.tid()
-        if j >= count:
-            return
-        key = keys[j]
-        if key >= inactive_key:
-            sorted_keys[j] = sentinel
-            sorted_indices[j] = -1
-        else:
-            sorted_keys[j] = key
-            sorted_indices[j] = values[j]
-
-    return SimpleNamespace(classify=classify, build=build, collect_diag=collect_diag,
+    fill_walk_nodes = make_fill_nodes(wp, precision, compact=True, use_cutoff=use_cutoff)
+    return SimpleNamespace(classify=classify, build=build, prune_mapping=prune_mapping, collect_diag=collect_diag,
                            leaf_moments=leaf_moments, reduce_moments=reduce_moments,
-                           prepare_walk_slots=prepare_walk_slots, fill_walk_nodes=fill_walk_nodes,
-                           acceleration_walk=acceleration_walk,
-                           stable_id_keys=stable_id_keys, gather_sort_pairs=gather_sort_pairs,
-                           scatter_sorted_pairs=scatter_sorted_pairs)
+                           prepare_walk_slots=prepare_walk_slots, fill_walk_nodes=fill_walk_nodes)
