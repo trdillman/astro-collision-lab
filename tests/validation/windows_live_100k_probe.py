@@ -52,9 +52,12 @@ def start_main_trace(controller):
     def advance(self):
         TRACE["events"].append(("step",self.revision+1,time.perf_counter()))
         return real_advance(self)
-    def on_presented(self,revision,count,draw_start,packed,finished):
-        TRACE["events"].append(("present",revision,finished))
-        return real_presented(self,revision,count,draw_start,packed,finished)
+    def on_presented(self,revision,count,draw_start,packed,finished,*args,**kwargs):
+        previous=self.presented_revision
+        result=real_presented(self,revision,count,draw_start,packed,finished,*args,**kwargs)
+        if self.presented_revision>previous:
+            TRACE["events"].append(("present",revision,finished))
+        return result
     cls.advance,cls.on_presented=advance,on_presented
     def sampler():
         while not STATE.get("finished"):
@@ -71,14 +74,20 @@ def sample_environment(revision):
     if sys.platform!="win32":return
     import ctypes
     import os
+    from ctypes import wintypes
     user32=ctypes.windll.user32
+    user32.GetForegroundWindow.restype=wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes=(wintypes.HWND,ctypes.POINTER(wintypes.DWORD))
     hwnd=user32.GetForegroundWindow()
-    pid=ctypes.c_ulong()
-    user32.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+    pid=wintypes.DWORD()
+    if hwnd:
+        user32.GetWindowThreadProcessId(hwnd,ctypes.byref(pid))
+    foreground_pid=pid.value or None
     lo,hi,cur=ctypes.c_ulong(),ctypes.c_ulong(),ctypes.c_ulong()
     ctypes.windll.ntdll.NtQueryTimerResolution(ctypes.byref(lo),ctypes.byref(hi),ctypes.byref(cur))
     ENV_SAMPLES.append({"t":round(time.monotonic()-STATE["started"],3),"revision":revision,
-                        "foreground_is_blender":pid.value==os.getpid(),"foreground_pid":pid.value,
+                        "foreground_is_blender":None if foreground_pid is None else foreground_pid==os.getpid(),
+                        "foreground_pid":foreground_pid,
                         "timer_resolution_ms":cur.value/10000})
 
 def p95(values):
